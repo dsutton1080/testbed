@@ -1,1 +1,1 @@
-{"name":"testbed-browser-fixture","private":true,"type":"module","devDependencies":{"@playwright/test":"1.58.2"}}
+{"name":"testbed-browser-fixture","private":true,"type":"module","devDependencies":{"@playwright/test":"1.58.2","@testbed/playwright":"file:/home/dsutton/testbed/presets/playwright"}}

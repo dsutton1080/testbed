@@ -1,0 +1,4 @@
+version: 1
+name: node-yarn1
+tests:
+  unit: {run: node -e "require(\"is-odd\"); console.log(\"ok\")"}

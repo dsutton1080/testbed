@@ -31,17 +31,26 @@ The installed CLI is `~/.local/bin/act`. `tb ci` requires `.github/workflows/*.y
 act; `--list` is also accepted directly. Supply other runner mappings explicitly.
 
 Artifacts go to `$TB_RESULTS_DIR/act-artifacts`, or a fresh OS temp directory when no
-results directory was supplied. Temporary artifact directories are deliberately
-retained for inspection. The artifact server selects an available host port in
-21000–21999; act's cache server is disabled to avoid unrestricted random host ports.
-There is a small probe/start race; retry if a concurrent process claims that port.
-User-supplied act flags can override defaults and must respect the host's port rules.
+results directory was supplied (retained for inspection). The artifact server uses a free
+port in 21000-21999; act's cache server is disabled. `--list`, `--dryrun`, `--graph` start
+no containers and skip the lock and pre-flight.
 
-Act owns and cleans up its own containers. The wrapper adds `--rm` to clean up after
-failures too; passing `--reuse` explicitly retains successful jobs. The wrapper cannot
-reliably label all containers act creates, including workflow service/action
-containers, and does not run broad Docker cleanup commands. Thus act containers are
-an explicit exception to testbed's managed-container labeling convention. Act is not
+act is a documented exception to testbed's label/port isolation (SPEC "Deviations"): it
+names containers by workflow/job, uses host networking, and cannot be namespaced. `tb ci`
+therefore enforces:
+
+- **Machine-wide lock** `$XDG_STATE_HOME/testbed/act.lock`, taken with util-linux
+  `flock`: `tb ci` runs act as a child of `flock`, so the kernel releases the lock when the
+  holder dies (even SIGKILL; act inherits the descriptor, so an orphaned act keeps it held).
+  A second run waits and prints the holder (from the sidecar `act.lock.info`, written after
+  the lock is acquired); `--no-wait` fails fast with the same report.
+- **Pre-flight** (inside the lock) parses the selected workflows (honouring `-W`, `-j`, the
+  event argument and `needs`) and refuses to start if any service `ports:` host binding is
+  already listening, naming the port, workflow, job and service. Host ports outside
+  21000-21999, random-port bindings and dynamic (`${{ }}`) ports only produce warnings.
+- tb never removes containers itself; `--rm` asks act to clean up its own.
+
+Act is not
 an exact GitHub-hosted runner: macOS/Windows jobs, hosted permissions, OIDC, secrets,
 GitHub APIs and some actions need different setup. Supply tokens/secrets with act's
 own secret mechanisms; they are never inferred from testbed.
@@ -54,18 +63,33 @@ YAML dependency is isolated in `dagger/package.json`; neither CLI handler needs 
 Engine/SDK version is pinned by `dagger/dagger.json` (0.21.11 at installation).
 
 `test` reads the source's `testbed.yaml` and runs suites sequentially. With no `suite`,
-it selects suites without `needs: up`; explicitly selecting an up-dependent suite
-fails with guidance to use `playwright`. Detection uses each suite's `cwd`: `package.json`
-selects `node:22`, otherwise `pyproject.toml`/`requirements.txt` selects `python:3.12`.
-Node installs with `npm ci` when a lockfile exists, else `npm install`; Python installs
-requirements or the editable package. npm and pip download caches are Dagger cache
-volumes. Source `node_modules`, `.venv`, Python bytecode and Git metadata are excluded.
-No lint function is provided.
+it selects suites without `needs: up`; each skipped one is listed (by `tb dagger` on stderr
+and in the function output) with how to run it. Explicitly selecting an up-dependent suite
+fails with guidance to use `playwright`.
+
+Stack detection uses each suite's `cwd`; a suite `install:` string overrides it (SPEC).
+- Node (`node:22`): `packageManager`, else lockfile, picks npm (`npm ci`/`npm install`),
+  pnpm (`corepack enable && pnpm i --frozen-lockfile`) or yarn (`--frozen-lockfile` for v1,
+  `--immutable` for berry). One cache volume per manager.
+- Python (`python:3.12`), first match: `requirements/{test,development,dev}.txt`;
+  `requirements.txt` plus `requirements-test.txt`/`requirements-dev.txt`; `uv.lock` (uv sync
+  --frozen); `pyproject.toml` with `[project]` (`pip install -e '.[test,dev]' || pip install -e .`).
+- `@testbed/playwright` declared as `file:/home/dsutton/testbed/presets/playwright` is
+  satisfied by mounting the preset at that same absolute path (`tb dagger` passes it as
+  `--preset`; direct calls default to the repo's preset), with `install-links=true`.
+
+**Source filtering.** Every `source` argument is filtered at upload time by default:
+`**/node_modules`, `**/.venv`, `**/venv`, `**/__pycache__`, `.git`, `**/.env`, `**/.env.*`
+(but `.env.example`/`.env.sample` kept), `**/.next`, `**/dist`, `**/test-results`,
+`**/playwright-report`. Add project patterns with a top-level manifest key
+`dagger: { ignore: [uploads, data] }`, applied as a second filter inside the function.
+Verified by a test that checks `.env`, nested `.env.local`, `.git`, venvs, `uploads/` and
+`data/` are absent in the container.
 
 Declared postgres, redis and mongo modules become Dagger services, using their
 `version` parameters (defaults 16, 7-alpine and 7 respectively). Postgres honors
 `db`, `user`, `password`; Mongo honors `db`. Dagger exposes no host ports for these
-services. Service hostname/port/url/internalUrl templates and
+services. Service parameters are resolved by `tb dagger` with the CLI's templating (e.g. `{env.X}`, `{slug}`) and passed as `--service-params` JSON; direct `dagger call` uses the literal manifest values and errors on any remaining `{...}` placeholder. Service hostname/port/url/internalUrl templates and
 `TB_SERVICE_<NAME>_URL` refer to the container network, rather than localhost. Postgres
 also exposes db/user/password templates; Mongo exposes db. Unsupported modules fail
 explicitly. These are deliberately small equivalents of the shared modules, not a
@@ -93,12 +117,15 @@ outside this module's scope. Project commands may install extra tools themselves
 Dagger returns test stdout and propagates failures. Its results directory lives in the
 execution container; automatic report export/dashboard aggregation is not implemented.
 Dagger caches successful executions by input, and may replay results on repeated calls.
-The engine owns and stops its internal service containers. The engine created during
-verification is `dagger-engine-v0.21.11`, labeled `dev.testbed.managed=true` and
-`dev.testbed.slug=dagger-engine`, with a persistent Dagger cache volume. It is left
-available for reuse; never prune unrelated containers. On a fresh machine Dagger's
-automatic engine bootstrap does not set those labels; provision a labeled engine
-explicitly if enforcing that convention.
+The engine owns and stops its internal service containers; `tb gc`/`tb down` never stop it.
+
+**Engine labels.** Before each call `tb dagger` inspects `dagger-engine-v<version>`. If it
+is missing, tb provisions it itself with `dev.testbed.managed=true` and
+`dev.testbed.slug=dagger-engine` (privileged, `--restart unless-stopped`, named cache
+volume). Reason: Dagger would otherwise auto-bootstrap an unlabelled engine, and since tb
+creates this container it is entitled to label it. An existing engine that is unlabelled
+or stopped is never modified; tb refuses with instructions. The wrapper defaults
+`DAGGER_NO_NAG=1` and `DO_NOT_TRACK=1` (overridable from the environment).
 
 ## Verification fixtures
 
@@ -117,28 +144,16 @@ Python fixture runs pytest, connects to the bound Redis service, and verifies a
 round trip as well as URL template/env parity. The Node fixture also includes a tiny
 GitHub Actions workflow for `ci --list` verification without starting act job containers.
 
-Additional checks run during implementation:
+Additional checks:
 
 ```sh
-node --test dagger/test-fixtures/commands.test.mjs
-~/.local/bin/dagger -m /home/dsutton/testbed/dagger call playwright --source=/home/dsutton/testbed/dagger/test-fixtures/browser --suite=e2e
+node --test dagger/test-fixtures/commands.test.mjs   # fake act/docker/dagger on PATH, plus real secret-filter check
+dagger -m /home/dsutton/testbed/dagger call test --source=dagger/test-fixtures/python-reqdir   # also python-split, python-pyproject, python-uv, node-pnpm, node-yarn1
+dagger -m /home/dsutton/testbed/dagger call playwright --source=dagger/test-fixtures/browser --suite=e2e   # uses the preset
 ```
 
-The command tests exercise real act workflow listing, actionable errors, and the
-Dagger wrapper's source/suite forwarding while asserting exactly one stdout JSON
-object. The browser fixture uses a real Chromium page against a Node HTTP app bound
-inside Dagger.
-
-CLI integration contract: the main dispatcher must suppress its own normal output
-for `ci`/`dagger` once it has called these handlers, since the handlers already emit
-JSON and return the numeric exit code. Printing a dispatcher result afterward would
-violate the single-object stdout contract.
-
-Verified results: act 0.2.89; Dagger 0.21.11; TypeScript no-emit check passed;
-Node 1/1 passed; Python/Redis 1/1 passed; Chromium/app-service 1/1 passed;
-command integration tests 4/4 passed. No act job containers were started.
-
-The act container-label exception above is requested by the implementation brief.
-SPEC.md was left for its owner because this implementation owns only dagger/, the
-two CLI handlers, and this document. The coordinator should record that exception
-in SPEC.md's Deviations section if it is not already recorded there.
+The command tests cover missing binaries, exit-code propagation, single-JSON stdout,
+argument preservation, the flock lock (including kernel release after SIGKILL), pre-flight,
+engine provisioning/refusal, skipped-suite listing and service-param templating.
+Not covered by a fixture: yarn berry (`--immutable`) and `install:` overrides are untested
+against a real project.
