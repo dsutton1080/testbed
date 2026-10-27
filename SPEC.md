@@ -219,3 +219,22 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   cannot register themselves with the production proxies. Use a test-specific
   Compose file when a project depends on those settings. Source project files are
   never rewritten.
+
+- **`tb ci` (act) is a documented exception to label/port isolation** (orchestrator
+  decision after review). act names containers by workflow/job and uses host networking
+  for CI parity, so it cannot be namespaced without rewriting workflows. Mitigations,
+  which `tb ci` must enforce:
+  1. A machine-wide lock (`$XDG_STATE_HOME/testbed/act.lock`): one `tb ci` run at a
+     time; a second waits (with `--no-wait` to fail fast) and reports who holds it.
+  2. Pre-flight: parse the selected workflows; for every service `ports:` host binding
+     (e.g. `15432:5432`) refuse to start if the host port is already listening, naming
+     the port and workflow. Host ports outside 21000–21999 print a warning.
+  3. act's containers are recognised by name prefix `act-` only for reporting; tb never
+     removes them itself (act does its own cleanup).
+  Use `tb dagger` when you need a fully isolated containerized run.
+- **Dagger engine**: `tb doctor` checks the engine container exists and is labelled
+  `dev.testbed.managed=true`; `tb gc` and `tb down` must never stop it.
+- **Suite `install:`** (optional string): dependency-install command used by `tb dagger`
+  (and by `tb test` only when `--install` is passed). Overrides stack detection.
+- `tb dagger` resolves `services` params with the CLI's templating before calling the
+  Dagger module and passes them as JSON; direct `dagger call` gets literal values only.
