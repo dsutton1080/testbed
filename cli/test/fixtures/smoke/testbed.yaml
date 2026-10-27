@@ -1,0 +1,19 @@
+version: 1
+name: tb-smoke
+services:
+  redis: {}
+compose:
+  files: [compose.yml]
+  expose:
+    whoami: 80
+apps:
+  web:
+    run: python3 -m http.server {port} --bind 127.0.0.1
+    health: /
+    primary: true
+    env:
+      REDIS_URL: "{services.redis.url}"
+tests:
+  smoke:
+    run: node --input-type=module < verify.fixture
+    needs: up

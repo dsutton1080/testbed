@@ -1,0 +1,13 @@
+name: k6
+description: Run-only load testing (docker compose --profile tools run --rm k6 run ...)
+params: {version: latest}
+ports: {}
+service:
+  image: grafana/k6:{params.version}
+  profiles: [tools]
+  command: [version]
+  healthcheck: {test: [CMD, k6, version], interval: 10s, timeout: 3s, retries: 3}
+  mem_limit: 256m
+outputs:
+  url: http://k6:6565
+  internalUrl: http://k6:6565

@@ -1,0 +1,7 @@
+services:
+  whoami:
+    image: traefik/whoami:latest
+    container_name: testbed-name-must-be-reset
+    ports: ["58000:80"]
+    restart: always
+    mem_limit: 32m

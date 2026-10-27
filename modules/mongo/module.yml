@@ -1,0 +1,14 @@
+name: mongo
+description: MongoDB
+params: {version: "7", db: app}
+ports: {main: 27017}
+service:
+  image: mongo:{params.version}
+  volumes: ["mongo-data:/data/db"]
+  healthcheck: {test: [CMD, mongosh, --quiet, --eval, 'db.adminCommand("ping").ok'], interval: 3s, timeout: 5s, retries: 30}
+  mem_limit: 512m
+outputs:
+  host: 127.0.0.1
+  port: "{ports.main}"
+  url: mongodb://127.0.0.1:{ports.main}/{params.db}
+  internalUrl: mongodb://mongo:27017/{params.db}

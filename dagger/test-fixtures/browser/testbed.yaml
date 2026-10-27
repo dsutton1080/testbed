@@ -1,0 +1,11 @@
+version: 1
+name: dagger-browser-fixture
+apps:
+  web:
+    primary: true
+    run: node server.mjs {port}
+    health: /
+tests:
+  e2e:
+    run: npx playwright test
+    needs: up

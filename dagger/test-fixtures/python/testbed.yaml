@@ -1,0 +1,9 @@
+version: 1
+name: dagger-python-fixture
+services:
+  redis: {}
+tests:
+  unit:
+    run: pytest -q
+    env:
+      REDIS_URL: '{services.redis.url}'

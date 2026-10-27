@@ -1,0 +1,43 @@
+{
+  "name": "@testbed/playwright",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./index.cjs"
+      }
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "README.md",
+    "index.cjs",
+    "install.sh",
+    "install.mjs",
+    "index.d.cts"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.49 <2"
+  },
+  "dependencies": {
+    "@axe-core/playwright": "^4.10.0",
+    "allure-playwright": "^3.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "types": "./index.d.ts"
+}

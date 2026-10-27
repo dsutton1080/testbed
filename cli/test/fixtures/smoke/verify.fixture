@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+for (const key of ['TB_SLUG', 'TB_PROJECT_DIR', 'TB_BASE_URL', 'TB_BASE_URL_DIRECT', 'TB_WEB_URL', 'TB_WHOAMI_URL', 'TB_SERVICE_REDIS_URL', 'TB_RUN_ID', 'TB_RESULTS_DIR', 'TB_ALLURE_RESULTS_DIR', 'TB_SUITE']) assert.ok(process.env[key], `Missing ${key}`);
+assert.match(process.env.TB_RUN_ID, /^\d{8}-\d{6}-[a-f0-9]{4}$/);
+assert.equal(process.env.TB_SUITE, 'smoke');
+assert.match(await (await fetch(process.env.TB_BASE_URL_DIRECT)).text(), /testbed-smoke-ok/);
+for (const key of ['TB_WEB_URL', 'TB_WHOAMI_URL']) {
+  const url = new URL(process.env[key]);
+  const response = await new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: 8700, path: '/', headers: { host: url.host } }, res => { let body = ''; res.on('data', d => body += d); res.on('end', () => resolve({ status: res.statusCode, body })); }).on('error', reject);
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.body, key === 'TB_WEB_URL' ? /testbed-smoke-ok/ : /Hostname:/);
+}
+const redis = new URL(process.env.TB_SERVICE_REDIS_URL);
+await new Promise((resolve, reject) => {
+  const socket = net.connect(Number(redis.port), redis.hostname);
+  socket.setTimeout(3000, () => { socket.destroy(); reject(new Error('Redis timeout')); });
+  socket.on('error', reject);
+  socket.on('connect', () => socket.write('*1\r\n$4\r\nPING\r\n'));
+  socket.on('data', d => { try { assert.match(d.toString(), /PONG/); socket.destroy(); resolve(); } catch (e) { reject(e); } });
+});
+await fs.writeFile(`${process.env.TB_RESULTS_DIR}/junit.xml`, '<testsuites tests="1" failures="0"><testsuite name="smoke" tests="1"><testcase name="routes and redis"/></testsuite></testsuites>');
+console.log('host app, compose app, router, Redis and injected environment passed');

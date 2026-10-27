@@ -1,0 +1,7 @@
+{
+  "name": "testbed",
+  "engineVersion": "v0.21.11",
+  "sdk": {
+    "source": "typescript"
+  }
+}

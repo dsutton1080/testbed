@@ -1,0 +1,5 @@
+{
+  "name": "@testbed/reporting", "version": "0.1.0", "private": true, "type": "module",
+  "exports": "./src/index.mjs", "scripts": {"test": "node --test test/*.test.mjs"},
+  "dependencies": {"allure": "^3.0.0"}, "engines": {"node": ">=22"}
+}

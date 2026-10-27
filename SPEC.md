@@ -209,3 +209,13 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
 - `skills/testbed/SKILL.md`: how agents start envs, run tests, open the primary URL in the
   T3 preview, and post `summary.html` via `html_render`.
 - `tb up --json` / `tb url --json` outputs are the agent interface; keep them stable.
+
+## Deviations
+
+- Compose reuse is intentionally restricted for this live homelab: external
+  networks/volumes and service `network_mode` are rejected. Explicit network and
+  volume names are replaced with Compose project-scoped names, and copied service
+  labels beginning `traefik.`, `caddy`, or `coolify.` are removed so test containers
+  cannot register themselves with the production proxies. Use a test-specific
+  Compose file when a project depends on those settings. Source project files are
+  never rewritten.

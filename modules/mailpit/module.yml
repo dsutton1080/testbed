@@ -1,0 +1,15 @@
+name: mailpit
+description: Local email capture with routable UI
+params: {version: latest}
+ports: {smtp: 1025, ui: 8025}
+service:
+  image: axllent/mailpit:{params.version}
+  healthcheck: {test: [CMD, /mailpit, readyz], interval: 2s, timeout: 3s, retries: 30}
+  mem_limit: 128m
+outputs:
+  host: 127.0.0.1
+  port: "{ports.ui}"
+  url: http://127.0.0.1:{ports.ui}
+  smtpUrl: smtp://127.0.0.1:{ports.smtp}
+  smtpPort: "{ports.smtp}"
+  internalUrl: http://mailpit:8025

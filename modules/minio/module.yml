@@ -1,0 +1,17 @@
+name: minio
+description: S3-compatible object storage
+params: {version: latest, user: minioadmin, password: minioadmin}
+ports: {main: 9000, console: 9001}
+service:
+  image: minio/minio:{params.version}
+  command: [server, /data, --console-address, ':9001']
+  environment: {MINIO_ROOT_USER: "{params.user}", MINIO_ROOT_PASSWORD: "{params.password}"}
+  volumes: ["minio-data:/data"]
+  healthcheck: {test: [CMD-SHELL, 'curl -fsS http://localhost:9000/minio/health/live'], interval: 3s, timeout: 3s, retries: 30}
+  mem_limit: 512m
+outputs:
+  host: 127.0.0.1
+  port: "{ports.main}"
+  url: http://127.0.0.1:{ports.main}
+  consoleUrl: http://127.0.0.1:{ports.console}
+  internalUrl: http://minio:9000

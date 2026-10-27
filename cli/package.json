@@ -1,0 +1,1 @@
+{"name":"@testbed/cli","version":"1.0.0","private":true,"type":"module","engines":{"node":">=22"},"scripts":{"test":"node --test test/*.test.mjs","test:e2e":"bash test/e2e-smoke.sh"},"dependencies":{"yaml":"^2.8.1"}}

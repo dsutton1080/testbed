@@ -1,0 +1,17 @@
+version: 1
+name: hello-app
+services:
+  mailpit: {}
+apps:
+  web:
+    run: node server.mjs
+    env:
+      PORT: "{port}"
+    health: /healthz
+    primary: true
+tests:
+  unit:
+    run: node --test test/*.test.mjs
+  e2e:
+    run: npx playwright test
+    needs: up

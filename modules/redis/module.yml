@@ -1,0 +1,14 @@
+name: redis
+description: Redis
+params: {version: "7-alpine"}
+ports: {main: 6379}
+service:
+  image: redis:{params.version}
+  volumes: ["redis-data:/data"]
+  healthcheck: {test: [CMD, redis-cli, ping], interval: 2s, timeout: 3s, retries: 30}
+  mem_limit: 128m
+outputs:
+  host: 127.0.0.1
+  port: "{ports.main}"
+  url: redis://127.0.0.1:{ports.main}
+  internalUrl: redis://redis:6379
