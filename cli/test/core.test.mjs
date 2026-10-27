@@ -78,7 +78,8 @@ test('parallel allocator processes reserve distinct ports under exclusive lock',
     const ports = results.map(r => Number(r.stdout.trim()));
     assert.equal(new Set(ports).size, 8);
     assert.ok(ports.every(p => p >= 21000 && p <= 21999));
-    await assert.rejects(fs.access(path.join(dir, 'testbed/ports.lock')));
+    // flock files persist by design; the lock itself must be free afterwards.
+    assert.equal((await command('flock', ['-x', '-n', path.join(dir, 'testbed/ports.lock'), 'true'], { allowFailure: true })).code, 0);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 test('all seven modules have healthcheck, memory limit and URL output', async () => {

@@ -66,7 +66,12 @@ reports/                     generated output (gitignored except index)
   (use an exclusive lockfile with retry).
 
 User config (optional) `~/.config/testbed/config.yaml`:
-`{ maxEnvs: 4, portRange: [21000, 21999], routerPort: 8700, reportsDir: ~/testbed/reports }`.
+`{ maxEnvs: 4, portRange: [21000, 21999], routerName: testbed-router, routerPort: 8700,
+routerAdminPort: 2719, reportsDir: ~/testbed/reports }`. `routerName` must match
+`testbed-router[-x]`; router ports must be 8700/2719 or inside 21000–21999 (the allocator
+never hands them out). The router carries `dev.testbed.installation=<stateRoot>` and tb
+refuses to reload/remove a router belonging to another state root. Locks (`ports.lock`,
+`router.lock`, `act.lock`) are kernel `flock` locks released when the holder dies.
 
 ## Manifest: `testbed.yaml`
 
@@ -82,7 +87,7 @@ services:                        # shared modules from ~/testbed/modules (option
 compose:                         # optional: reuse the project's own compose file(s)
   files: [docker-compose.yml]
   expose:                        # compose service -> container port to route/allocate
-    backend: 8000
+    backend: { port: 8000, health: /health }   # or just a port number
     frontend: 3000
   primary: frontend
   env:                           # env injected into compose (interpolation vars)
@@ -108,6 +113,11 @@ tests:                           # named suites
 Rules:
 - `compose` and `apps` may coexist. Anything under `compose.expose` or `apps` is an
   "app": gets a port, a hostname, a router route, and `{apps.<name>.url}`.
+- `compose.expose.<svc>` is a container port, or `{ port, health }` where `health` is an
+  HTTP path (polled until 2xx/3xx) or `false` (rely only on the Docker healthcheck).
+  Default when `health` is omitted: if the container has a Docker healthcheck (compose
+  or image), `up --wait` waits for it and tb only checks that the port accepts TCP;
+  otherwise tb polls `GET /` and accepts any status < 500.
 - `needs: up` → `tb test` brings the env up first if it is not running.
 - Templating in any string: `{port}` (current app's port), `{slug}`,
   `{apps.<n>.url|port|directUrl}`, `{services.<n>.<key>}`, `{env.<VAR>}`.
@@ -180,15 +190,19 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   `result.json` = `{suite, status:"passed"|"failed"|"error", exitCode, durationMs,
   startedAt, finishedAt}`, optional `junit.xml`, `allure-results/`, `playwright-report/`.
 - Run-level `run.json` = `{runId, slug, name, branch, commit, startedAt, finishedAt,
-  status, suites:[...result.json]}` and `summary.html` (self-contained, no external
+  status, suites:[...result.json]}` (`status:"running", finishedAt:null` while in progress;
+  such runs are never finalised or pruned) and `summary.html` (self-contained, no external
   assets, uses CSS vars `--foreground --background --success --destructive --muted`
-  with fallbacks, so it can be rendered inline in T3).
-- `reporting/` exposes `buildRunSummary(runDir)` and `buildDashboard(reportsDir)` (ESM),
+  with fallbacks) plus `summary.embed.html` (same content, no outer padding/background,
+  for T3 `html_render`). Both list absolute artifact paths.
+- `reporting/` exposes `buildRunSummary(runDir, {protect})` and
+  `buildDashboard(reportsDir, {protect})` → `{file, warnings}` (ESM),
   and CLI `node reporting/src/cli.mjs run <runDir>|dashboard <reportsDir>`.
   Dashboard = `<reportsDir>/index.html`: every project/slug, last N runs, pass/fail,
   links to per-run summaries and Allure reports. Allure HTML generated per run when
   `allure-results` exist and the `allure` CLI (Allure 3, npm `allure`) is available.
-- Retention: keep last 20 runs per slug.
+- Retention (only in `reporting/`): keep the newest 20 *completed* runs per slug by
+  `run.json.startedAt`; never follow symlinks; delete via rename into `.trash-*` + re-verify.
 
 ## Playwright preset (`@testbed/playwright`)
 
@@ -202,12 +216,12 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
 - `test` fixture export extending Playwright's with `axe` (`await axe.check(page,
   {disableRules})` fails on serious/critical violations and attaches the report) and
   `mailpit` helper (fetch latest email to an address) when `TB_SERVICE_MAILPIT_URL` set.
-- Projects consume it via `"@testbed/playwright": "file:/home/dsutton/testbed/presets/playwright"`.
+- Projects install it with `presets/playwright/install.sh <projectDir>` (see Deviations).
 
 ## T3 / agent integration
 
 - `skills/testbed/SKILL.md`: how agents start envs, run tests, open the primary URL in the
-  T3 preview, and post `summary.html` via `html_render`.
+  T3 preview, and post `summary.embed.html` via `html_render`.
 - `tb up --json` / `tb url --json` outputs are the agent interface; keep them stable.
 
 ## Deviations
@@ -238,3 +252,16 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   (and by `tb test` only when `--install` is passed). Overrides stack detection.
 - `tb dagger` resolves `services` params with the CLI's templating before calling the
   Dagger module and passes them as JSON; direct `dagger call` gets literal values only.
+
+- **`@testbed/playwright` requires `install-links=true`.** npm's default for `file:`
+  directories is a symlink, which makes the preset resolve a second, private copy of
+  `@playwright/test` and breaks fixtures. `presets/playwright/install.sh <projectDir>` writes
+  `install-links=true` to the project's `.npmrc` (for npm workspaces, the workspace root's
+  `.npmrc`, installing with `-w <member>`) so npm copies the preset; it never writes
+  `~/.npmrc`. Consequences: (1) the installed copy is a snapshot — re-run `install.sh` after
+  changing `presets/playwright`; (2) the setting applies to the project's other `file:` deps
+  too; (3) the `.npmrc` line must stay for CI and later `npm ci`. Duplicate detection is
+  cwd-independent: it fires only if the preset resolved a private Playwright inside its own
+  directory or one different from the running Playwright CLI's package.
+- **minio module** uses the community `pgsty/minio` image: upstream `minio/minio` and
+  `quay.io/minio/minio` images are no longer pullable (checked 2026-10-27).

@@ -9,7 +9,7 @@ import { identity, up, down, injectedEnv, templateContext, listEnvs, gc, isRunni
 import { testSuites, reportAll } from './reports.mjs';
 import { routerAction, routerStatus } from './router.mjs';
 import { command, available, exists, template, shellQuote } from './util.mjs';
-import { runShell } from './runner.mjs';
+import { runShell, systemdAvailable } from './runner.mjs';
 import { composeArgs } from './compose.mjs';
 import { isPortFree } from './ports.mjs';
 export function parseArgs(raw) {
@@ -48,7 +48,9 @@ async function init(projectDir) {
 }
 async function doctor() {
   const checks = {};
-  for (const bin of ['docker', 'mise', 'act', 'dagger']) checks[bin] = { installed: await available(bin), required: bin === 'docker' };
+  const cfg = await config();
+  for (const bin of ['docker', 'flock', 'mise', 'act', 'dagger']) checks[bin] = { installed: await available(bin), required: ['docker', 'flock'].includes(bin) };
+  checks.systemdUserScope = { available: await systemdAvailable(), note: 'host apps run in a systemd user scope when available; otherwise process-group + token cleanup' };
   if (checks.docker.installed) {
     const daemon = await command('docker', ['info', '--format', '{{.ServerVersion}}'], { allowFailure: true });
     checks.docker.running = !daemon.code;
@@ -56,16 +58,20 @@ async function doctor() {
     const [major, minor] = compose.stdout.trim().replace(/^v/, '').split('.').map(Number);
     checks.compose = { version: compose.stdout.trim(), ok: !compose.code && (major > 2 || major === 2 && minor >= 24) };
     try { checks.router = await routerStatus(); } catch (e) { checks.router = { running: false, error: e.message }; }
+    // Shared Dagger engine: reported only; tb never stops or removes it.
+    const engines = await command('docker', ['ps', '-a', '--filter', 'name=^dagger-engine', '--format', '{{.Names}}\t{{.State}}\t{{.Label "dev.testbed.managed"}}\t{{.Label "dev.testbed.slug"}}'], { allowFailure: true });
+    const containers = engines.code ? [] : engines.stdout.trim().split('\n').filter(Boolean).map(line => { const [name, state, managed, slug] = line.split('\t'); return { name, running: state === 'running', labelled: managed === 'true' && slug === 'dagger-engine' }; });
+    checks.daggerEngine = { present: containers.length > 0, containers, ok: containers.some(c => c.labelled), protected: true };
   }
-  const cfg = await config();
   const reservations = new Set((await listStates()).flatMap(s => Object.values(s.ports || {})));
   let firstFree = null;
   for (let port = cfg.portRange[0]; port <= cfg.portRange[1]; port++) if (!reservations.has(port) && await isPortFree(port)) { firstFree = port; break; }
   checks.ports = { range: cfg.portRange, reserved: reservations.size, firstFree, ok: firstFree !== null };
-  checks.routerPorts = { http: { port: 8700, free: await isPortFree(8700) }, admin: { port: 2719, free: await isPortFree(2719) } };
-  return { checks, ok: !!checks.docker.running && !!checks.compose?.ok && checks.ports.ok, exitCode: checks.docker.running && checks.compose?.ok && checks.ports.ok ? 0 : 1 };
+  checks.routerPorts = { name: cfg.routerName, http: { port: cfg.routerPort, free: await isPortFree(cfg.routerPort) }, admin: { port: cfg.routerAdminPort, free: await isPortFree(cfg.routerAdminPort) } };
+  const ok = !!checks.docker.running && !!checks.compose?.ok && checks.ports.ok && checks.flock.installed;
+  return { checks, ok, exitCode: ok ? 0 : 1 };
 }
-const help = `tb <init|up|down|status|ls|url|env|exec|logs|test|report|gc|doctor|router|ci|dagger>\nAll commands: -C <dir> --json\ndown [--volumes]; url [app] [--direct]; env [--shell]; exec -- <cmd>\nlogs [app] [-f]; test [suite...]; report [--open]; router up|down|reload`;
+const help = `tb <init|up|down|status|ls|url|env|exec|logs|test|report|gc|doctor|router|ci|dagger>\nAll commands: -C <dir> --json\ndown [--volumes]; url [app] [--direct]; env [--shell]; exec -- <cmd>\nlogs [app] [-f]; test [suite...] [--install]; report [--open]; router up|down|reload`;
 export async function dispatch(opts) {
   const { command: cmd, argv, json } = opts;
   if (['help', '--help', '-h'].includes(cmd)) return { help };
@@ -83,7 +89,7 @@ export async function dispatch(opts) {
   if (cmd === 'up') return up(projectDir, manifest);
   if (cmd === 'down') return down(state, argv.includes('--volumes'));
   if (cmd === 'status') return state ? { ...state, running: await isRunning(state), stale: !await exists(projectDir) } : { slug: info.slug, projectDir, status: 'stopped', running: false };
-  if (cmd === 'test') return testSuites(projectDir, manifest, argv.filter(a => a !== '--'));
+  if (cmd === 'test') return testSuites(projectDir, manifest, argv.filter(a => !['--', '--install'].includes(a)), { install: argv.includes('--install') });
   const fallback = state || { slug: info.slug, name: manifest.name, branch: info.branch, projectDir, apps: {}, services: {} };
   if (['ci', 'dagger'].includes(cmd)) {
     let module;

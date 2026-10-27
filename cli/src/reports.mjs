@@ -11,11 +11,17 @@ export async function reporting() {
   try { return await import('../../reporting/src/index.mjs'); }
   catch (e) { console.error(`Warning: reporting module unavailable (${e.message}); raw JSON results remain available.`); return null; }
 }
-async function build(report, method, argument) {
+async function build(report, method, ...args) {
   if (!report) return;
-  try { return await report[method](argument); } catch (e) { console.error(`Warning: ${method} failed: ${e.message}`); }
+  try { return await report[method](...args); } catch (e) { console.error(`Warning: ${method} failed: ${e.message}`); }
 }
-export async function testSuites(projectDir, manifest, names = []) {
+// buildDashboard returns { file, warnings }; warnings go to stderr and JSON.
+function dashboardWarnings(result) {
+  const warnings = Array.isArray(result?.warnings) ? result.warnings.map(String) : [];
+  for (const w of warnings) console.error(`Warning: ${w}`);
+  return warnings;
+}
+export async function testSuites(projectDir, manifest, names = [], { install = false } = {}) {
   const suites = names.length ? names : Object.keys(manifest.tests || {});
   if (!suites.length) throw new Error('No test suites configured in testbed.yaml');
   for (const n of suites) if (!Object.hasOwn(manifest.tests || {}, n)) throw new Error(`Unknown test suite: ${n}`);
@@ -38,7 +44,10 @@ export async function testSuites(projectDir, manifest, names = []) {
     const log = createWriteStream(path.join(suiteDir, 'stdout.log'));
     try {
       const spec = template(manifest.tests[suite], context);
-      const r = await runShell(projectDir, spec.cwd, spec.run, env, log);
+      // `install` is opt-in for host runs (`tb test --install`); tb dagger always uses it.
+      let r = install && spec.install ? await runShell(projectDir, spec.cwd, spec.install, env, log) : { code: 0 };
+      if (r.code) { result.install = 'failed'; log.write(`tb: install command failed (${r.code})\n`); }
+      else r = await runShell(projectDir, spec.cwd, spec.run, env, log);
       result.exitCode = r.code; result.status = r.code ? 'failed' : 'passed';
     } catch (e) { log.write(`${e.stack}\n`); result.error = e.message; }
     finally { await new Promise(resolve => log.end(resolve)); }
@@ -51,27 +60,34 @@ export async function testSuites(projectDir, manifest, names = []) {
   run.status = run.suites.every(s => s.status === 'passed') ? 'passed' : run.suites.some(s => s.status === 'error') ? 'error' : 'failed';
   await atomicJSON(path.join(runDir, 'run.json'), run);
   const report = await reporting();
-  await build(report, 'buildRunSummary', runDir);
-  const slugDir = path.dirname(runDir);
-  const dirs = (await fs.readdir(slugDir, { withFileTypes: true })).filter(d => d.isDirectory() && /^\d{8}-\d{6}-[a-f0-9]{4}$/.test(d.name)).map(d => d.name).sort().reverse();
-  for (const old of dirs.slice(20)) await fs.rm(path.join(slugDir, old), { recursive: true, force: true });
-  await build(report, 'buildDashboard', cfg.reportsDir);
-  return { ...run, runDir, summary: path.join(runDir, 'summary.html'), exitCode: run.status === 'passed' ? 0 : 1 };
+  // Retention lives only in reporting/ (realpath containment, completed runs
+  // only, protected runs kept). Never prune here.
+  await build(report, 'buildRunSummary', runDir, { protect: [runDir] });
+  const warnings = dashboardWarnings(await build(report, 'buildDashboard', cfg.reportsDir, { protect: [runDir] }));
+  return { ...run, runDir, summary: path.join(runDir, 'summary.html'), summaryEmbed: path.join(runDir, 'summary.embed.html'), warnings, exitCode: run.status === 'passed' ? 0 : 1 };
 }
 export async function reportAll(open = false) {
   const cfg = await config();
   const report = await reporting();
   const runs = path.join(cfg.reportsDir, 'runs');
+  // Runs still in progress (another tb test) must be neither finalized nor pruned.
+  const inProgress = [];
+  const completed = [];
   if (await exists(runs)) for (const slug of await fs.readdir(runs)) {
     const slugDir = path.join(runs, slug);
-    if (!(await fs.stat(slugDir)).isDirectory()) continue;
+    if (!(await fs.lstat(slugDir)).isDirectory()) continue; // never follow symlinks out of reportsDir
     for (const runId of await fs.readdir(slugDir)) {
       const dir = path.join(slugDir, runId);
-      if (await exists(path.join(dir, 'run.json'))) await build(report, 'buildRunSummary', dir);
+      let run;
+      try { run = JSON.parse(await fs.readFile(path.join(dir, 'run.json'), 'utf8')); } catch { continue; }
+      (run.finishedAt ? completed : inProgress).push(dir);
     }
   }
-  await build(report, 'buildDashboard', cfg.reportsDir);
+  for (const dir of completed) await build(report, 'buildRunSummary', dir, { protect: inProgress });
+  const warnings = dashboardWarnings(await build(report, 'buildDashboard', cfg.reportsDir, { protect: inProgress }));
+  const summaries = [];
+  for (const dir of completed) if (await exists(path.join(dir, 'summary.html'))) summaries.push({ runDir: dir, summary: path.join(dir, 'summary.html'), summaryEmbed: path.join(dir, 'summary.embed.html') });
   const dashboard = path.join(cfg.reportsDir, 'index.html');
   if (open && await exists(dashboard)) await command('xdg-open', [dashboard], { allowFailure: true });
-  return { reportsDir: cfg.reportsDir, dashboard, available: !!report };
+  return { reportsDir: cfg.reportsDir, dashboard, available: !!report, warnings, summaries };
 }

@@ -1,6 +1,6 @@
 name: k6
 description: Run-only load testing (docker compose --profile tools run --rm k6 run ...)
-params: {version: latest}
+params: {version: "2.3.0"}
 ports: {}
 service:
   image: grafana/k6:{params.version}

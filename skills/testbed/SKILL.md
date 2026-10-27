@@ -49,7 +49,7 @@ tb down                 # when you're finished, unless the user wants it left ru
 ## Reporting results
 
 `tb test` writes `~/testbed/reports/runs/<slug>/<runId>/` with `run.json` and a
-self-contained `summary.html`. In T3, publish the summary inline with `html_render`
+self-contained `summary.html` (plus `summary.embed.html` for inline use). In T3, publish `summary.embed.html` inline with `html_render`
 (read the file, pass it as `html`) instead of pasting long logs. The cross-project
 dashboard is `~/testbed/reports/index.html` (`tb report`).
 When a suite fails, read `<suite>/stdout.log` and Playwright traces

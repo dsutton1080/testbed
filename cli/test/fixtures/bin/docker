@@ -1,0 +1,39 @@
+#!/usr/bin/env node
+// Fake `docker` for tests that would otherwise mutate the live homelab daemon.
+// Scenario JSON (FAKE_DOCKER_SCENARIO file): { containers: [{Id, Name, Config:{Labels}, State}],
+// volumes: [{Name, Labels}], networks: [{Id, Name, Labels}] }. Every invocation is
+// appended as a JSON line to FAKE_DOCKER_LOG. Mutating commands only log.
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify(args) + '\n');
+const s = JSON.parse(fs.readFileSync(process.env.FAKE_DOCKER_SCENARIO, 'utf8'));
+const containers = s.containers || [], volumes = s.volumes || [], networks = s.networks || [];
+const out = v => { process.stdout.write(typeof v === 'string' ? v : JSON.stringify(v)); process.exit(0); };
+const fail = msg => { process.stderr.write(msg + '\n'); process.exit(1); };
+const filters = () => args.flatMap((a, i) => a === '--filter' ? [args[i + 1]] : []);
+const labelMatch = (labels, f) => { const [k, v] = f.slice('label='.length).split('='); return labels?.[k] === v; };
+const [a0, a1] = args;
+if (a0 === 'ps') {
+  const fs_ = filters();
+  out(containers.filter(c => fs_.every(f => !f.startsWith('label=') || labelMatch(c.Config?.Labels, f))).map(c => c.Id).join('\n'));
+}
+if ((a0 === 'container' && a1 === 'inspect') || a0 === 'inspect') {
+  const ids = args.slice(a0 === 'inspect' ? 1 : 2);
+  const found = ids.map(id => containers.find(c => c.Id === id || c.Name.replace(/^\//, '') === id));
+  if (found.some(f => !f)) fail(`Error response from daemon: No such container: ${ids[found.findIndex(f => !f)]}`);
+  out(found);
+}
+if (a0 === 'volume' && a1 === 'ls') out(volumes.filter(v => filters().every(f => labelMatch(v.Labels, f))).map(v => v.Name).join('\n'));
+if (a0 === 'volume' && a1 === 'inspect') {
+  const v = volumes.find(x => x.Name === args[2]);
+  if (!v) fail(`Error response from daemon: get ${args[2]}: no such volume`);
+  out([v]);
+}
+if (a0 === 'network' && a1 === 'ls') {
+  const fs_ = filters();
+  const match = networks.filter(n => fs_.every(f => f.startsWith('name=') ? n.Name.includes(f.slice(5)) : labelMatch(n.Labels, f)));
+  out(args.includes('-q') ? match.map(n => n.Id).join('\n') : match.map(n => `${n.Id} ${n.Name}`).join('\n'));
+}
+if (a0 === 'network' && a1 === 'inspect') out(args.slice(2).map(id => networks.find(n => n.Id === id)));
+// compose, rm, run, ...: record only.
+process.exit(0);

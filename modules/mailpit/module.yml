@@ -1,6 +1,6 @@
 name: mailpit
 description: Local email capture with routable UI
-params: {version: latest}
+params: {version: "v1.32.0"}
 ports: {smtp: 1025, ui: 8025}
 service:
   image: axllent/mailpit:{params.version}

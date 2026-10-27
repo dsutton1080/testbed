@@ -5,7 +5,7 @@ import { makeSlug, gitInfo } from './slug.mjs';
 import { loadModules, materializeModules } from './modules.mjs';
 import { allocatePorts } from './ports.mjs';
 import { template, exists, command } from './util.mjs';
-import { prepareCompose, composeUp, composeDown, assertProjectOwned } from './compose.mjs';
+import { prepareCompose, composeUp, composeDown, assertProjectOwned, serviceHealthchecks, composeHealthCheck } from './compose.mjs';
 import { startApp, stopApp, waitHealth, processAlive } from './runner.mjs';
 import { routerAction } from './router.mjs';
 export async function identity(projectDir, manifest) {
@@ -45,9 +45,10 @@ async function cleanup(state, volumes) {
   // Remove routes before releasing reservations, including when cleanup fails.
   state.status = errors.length ? 'error' : 'stopping';
   await saveState(state);
-  try { await routerAction('reload'); } catch (e) { errors.push(e.message); }
+  // A router owned by another installation never held these routes: skip it.
+  try { await routerAction('reload', { skipForeign: true }); } catch (e) { errors.push(e.message); }
   state.status = errors.length ? 'error' : 'stopped';
-  if (!errors.length) { state.ports = {}; for (const app of Object.values(state.apps || {})) { delete app.pid; delete app.processStart; delete app.processToken; } }
+  if (!errors.length) { state.ports = {}; for (const app of Object.values(state.apps || {})) { delete app.pid; delete app.processStart; delete app.processToken; delete app.unit; } }
   await saveState(state);
   if (errors.length) throw new Error(`Cleanup incomplete: ${errors.join('; ')}`);
 }
@@ -67,13 +68,13 @@ export async function up(projectDir, manifest) {
       appNames.push('mailpit');
     }
     const keys = [...Object.keys(manifest.apps || {}).map(n => `apps.${n}`), ...Object.keys(manifest.compose?.expose || {}).map(n => `apps.${n}`), ...Object.entries(modules).flatMap(([n, m]) => Object.keys(m.ports || {}).map(k => `services.${n}.${k}`))];
-    const ports = await allocatePorts(keys, states, cfg.portRange);
+    const ports = await allocatePorts(keys, states, cfg.portRange, [cfg.routerPort, cfg.routerAdminPort]);
     const state = { slug: info.slug, name: manifest.name, projectDir, branch: info.branch, composeProject: `tb-${info.slug}`, ports, apps: {}, services: {}, status: 'starting', createdAt: info.existing?.createdAt || new Date().toISOString() };
     state.primary = Object.entries(manifest.apps || {}).find(([, a]) => a.primary)?.[0] || manifest.compose?.primary || appNames[0] || null;
     for (const name of appNames) {
       const port = ports[`apps.${name}`] || ports[`services.${name}.ui`];
       const host = name === state.primary ? `${state.slug}.localhost` : `${name}.${state.slug}.localhost`;
-      state.apps[name] = { kind: manifest.apps?.[name] ? 'host' : 'compose', port, url: `http://${host}:8700`, directUrl: `http://127.0.0.1:${port}`, logFile: path.join(stateRoot(), 'logs', state.slug, `${name}.log`) };
+      state.apps[name] = { kind: manifest.apps?.[name] ? 'host' : 'compose', port, url: `http://${host}:${cfg.routerPort}`, directUrl: `http://127.0.0.1:${port}`, logFile: path.join(stateRoot(), 'logs', state.slug, `${name}.log`) };
     }
     const materialized = materializeModules(modules, ports, { slug: state.slug, apps: state.apps, services: {}, env: process.env }, projectDir);
     state.services = materialized.outputs;
@@ -92,7 +93,13 @@ export async function up(projectDir, manifest) {
         await startApp(projectDir, spec, state.apps[name], context, injectedEnv(state));
         await saveState(state);
       }
-      for (const [name, app] of Object.entries(state.apps)) await waitHealth(app, template(manifest.apps?.[name]?.health || '/', { ...context, port: app.port }), 120_000, app.kind === 'host');
+      const dockerHealth = state.compose ? await serviceHealthchecks(state) : {};
+      for (const [name, app] of Object.entries(state.apps)) {
+        const check = app.kind === 'host'
+          ? { type: 'http', path: template(manifest.apps[name].health || '/', { ...context, port: app.port }), accept: 'success' }
+          : composeHealthCheck(manifest.compose?.expose?.[name], !!dockerHealth[name]);
+        await waitHealth(app, check, 120_000, app.kind === 'host');
+      }
       state.status = 'running'; await saveState(state);
       await routerAction('up');
       return state;
@@ -114,9 +121,12 @@ export async function listEnvs() {
   return Promise.all((await listStates()).map(async e => ({ ...e, stale: !await exists(e.projectDir), running: await isRunning(e) })));
 }
 export async function gc() {
-  const removed = [];
+  // Only environments from this installation's state are touched; their
+  // containers are verified by label (never the Dagger engine or the router).
+  const removed = [], failed = [];
   for (const state of await listStates()) if (!await exists(state.projectDir)) {
-    await down(state); await fs.unlink(stateFile(state.slug)); removed.push(state.slug);
+    try { await down(state); await fs.unlink(stateFile(state.slug)); removed.push(state.slug); }
+    catch (e) { failed.push({ slug: state.slug, error: e.message }); }
   }
-  return { removed };
+  return { removed, failed, exitCode: failed.length ? 1 : 0 };
 }

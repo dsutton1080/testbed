@@ -9,7 +9,7 @@ assert.match(await (await fetch(process.env.TB_BASE_URL_DIRECT)).text(), /testbe
 for (const key of ['TB_WEB_URL', 'TB_WHOAMI_URL']) {
   const url = new URL(process.env[key]);
   const response = await new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port: 8700, path: '/', headers: { host: url.host } }, res => { let body = ''; res.on('data', d => body += d); res.on('end', () => resolve({ status: res.statusCode, body })); }).on('error', reject);
+    http.get({ host: '127.0.0.1', port: Number(url.port), path: '/', headers: { host: url.host } }, res => { let body = ''; res.on('data', d => body += d); res.on('end', () => resolve({ status: res.statusCode, body })); }).on('error', reject);
   });
   assert.equal(response.status, 200);
   assert.match(response.body, key === 'TB_WEB_URL' ? /testbed-smoke-ok/ : /Hostname:/);

@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { ROOT, template, exists } from './util.mjs';
+import { ROOT, template, exists, composeEscape } from './util.mjs';
 export async function loadModules(manifest) {
   const result = {};
   for (const [name, params] of Object.entries(manifest.services || {})) {
@@ -23,10 +23,13 @@ export function materializeModules(modules, allocated, context, projectDir) {
       try {
         const ports = Object.fromEntries(Object.keys(module.ports || {}).map(k => [k, allocated[`services.${name}.${k}`]]));
         const local = { ...context, services: { ...context.services, ...outputs }, params: template(module.params, { ...context, services: { ...context.services, ...outputs } }), ports };
-        const service = template(module.service, local);
+        // Substituted values (params, outputs, env) are literal data: escape `$`
+        // so Compose does not interpolate them (`pass$word` must stay intact).
+        // Intentional `$$`/`${...}` in the module's own service text is kept.
+        const service = template(module.service, local, composeEscape);
         const output = template(module.outputs || {}, local);
         service.ports = Object.entries(module.ports || {}).map(([k, target]) => `127.0.0.1:${ports[k]}:${target}`);
-        if (name === 'wiremock') service.volumes = [`${path.resolve(projectDir, local.params.mappings)}:/home/wiremock/mappings:ro`];
+        if (name === 'wiremock') service.volumes = [`${composeEscape(path.resolve(projectDir, local.params.mappings))}:/home/wiremock/mappings:ro`];
         if (output.port) output.port = Number(output.port);
         services[name] = service; outputs[name] = output;
       } catch (e) {

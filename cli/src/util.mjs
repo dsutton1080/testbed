@@ -29,14 +29,18 @@ export async function command(bin, args = [], opts = {}) {
   });
 }
 export async function available(bin) { return command('sh', ['-c', `command -v ${shellQuote(bin)}`], { allowFailure: true }).then(r => r.code === 0); }
-export function template(value, context) {
+// `transform` post-processes each substituted value (not the template text),
+// e.g. to escape `$` for Compose interpolation.
+export function template(value, context, transform = v => v) {
   if (typeof value === 'string') return value.replace(/(?<!\$)\{([a-zA-Z_][\w.-]*)\}/g, (_, key) => {
     let found = context;
     for (const part of key.split('.')) found = found != null && Object.hasOwn(Object(found), part) ? found[part] : undefined;
     if (found === undefined || found === null || typeof found === 'object') throw new Error(`Unknown placeholder: {${key}}`);
-    return String(found);
+    return transform(String(found));
   });
-  if (Array.isArray(value)) return value.map(v => template(v, context));
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, template(v, context)]));
+  if (Array.isArray(value)) return value.map(v => template(v, context, transform));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, template(v, context, transform)]));
   return value;
 }
+// Compose interpolates `$VAR`/`${VAR}` in every string; `$$` is a literal `$`.
+export const composeEscape = v => v.replaceAll('$', '$$$$');
