@@ -8,6 +8,6 @@ if (!['run', 'dashboard'].includes(command) || !dir || extra.length) {
 } else {
   try {
     if (command === 'run') { await buildRunSummary(dir); console.log(path.resolve(dir, 'summary.html')); }
-    else console.log(await buildDashboard(dir));
+    else { const { file, warnings } = await buildDashboard(dir); for (const warning of warnings) console.error(`Warning: ${warning}`); console.log(file); }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

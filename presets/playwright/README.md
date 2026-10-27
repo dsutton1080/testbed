@@ -6,7 +6,7 @@ Install and pin your own `@playwright/test` dev dependency, then run:
 /home/dsutton/testbed/presets/playwright/install.sh /absolute/path/to/project
 ```
 
-The installer preserves existing `.npmrc` settings, sets `install-links=true`, and runs `npm i -D @testbed/playwright@file:/home/dsutton/testbed/presets/playwright`. npm must copy this local package into the consumer's `node_modules` so the Playwright peer resolves from that project. A symlinked `file:` install can load a second Playwright instance; imports detect this and explain how to reinstall. Run Playwright from the project root. Keep `install-links=true` for subsequent `npm install` / `npm ci` commands (including CI).
+The installer preserves existing `.npmrc` settings, sets `install-links=true`, and runs `npm i -D @testbed/playwright@file:/home/dsutton/testbed/presets/playwright`. npm must copy this local package into the consumer's `node_modules` so the Playwright peer resolves from that project. A symlinked `file:` install can load a second Playwright instance; imports detect this and explain how to reinstall. Keep `install-links=true` for subsequent `npm install` / `npm ci` commands (including CI).
 
 Node 22+; ESM and CommonJS exports include types, with no build step. CommonJS projects can use `require('@testbed/playwright')` or a `playwright.config.ts` with TypeScript imports, including Next.js projects without `"type": "module"`.
 
@@ -37,3 +37,10 @@ Chromium is always enabled. `TB_BROWSERS=firefox,webkit` adds those browsers (in
 Overrides recursively merge plain objects; arrays replace their defaults. The `projects` array is special: matching names merge recursively, new names append. `webServer` passes through normally; choose a port in 21000–21999 on the shared machine. Use `--project=chromium` or `--project=visual` to select a subset. Baselines are ordinary Playwright snapshots beside the tests; create with `--update-snapshots` and review before committing.
 
 Run all package tests: `npm ci && npm test`. The external-consumer regressions install fresh ESM and CommonJS projects, run real Chromium/axe tests on an available loopback port in 21000–21999, verify fixture values and explicit visual overrides, and close their servers. Chromium must already be installed.
+
+## Layouts, workspaces and reinstalling
+
+- The duplicate-Playwright check does not depend on the working directory. It flags a problem only when the preset resolved a private `@playwright/test` inside its own directory, or when that copy differs from the package owning the running Playwright CLI. So these all work with a single correct install: `frontend/node_modules/.bin/playwright test -c frontend/playwright.config.ts` from the repo root, running from a subdirectory with `-c ..`, and `npx playwright test` from an npm workspace member with Playwright hoisted to the root.
+- npm workspaces: `install.sh <memberDir>` finds the workspace root (a parent `package.json` whose `workspaces` includes the member), writes `install-links=true` to the root `.npmrc` (npm ignores member `.npmrc` files for workspace installs) and installs with `-w <member>`. It refuses to write `~/.npmrc`; existing `.npmrc` lines are preserved.
+- The installed copy is a snapshot. After changing anything in `presets/playwright`, reinstall in each consumer: `/home/dsutton/testbed/presets/playwright/install.sh /absolute/path/to/project`.
+- `install-links=true` applies to the whole project (or workspace root), so its other `file:` dependencies are also copied rather than symlinked. Re-run `npm install` after editing them, and expect those packages to no longer see live edits.

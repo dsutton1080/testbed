@@ -1,16 +1,38 @@
 const path = require('node:path');
-const { realpathSync } = require('node:fs');
-const { createRequire } = require('node:module');
-const consumerRequire = createRequire(path.join(process.cwd(), 'package.json'));
-// Direct package development is allowed; installed consumers must share one peer.
-if (realpathSync(process.cwd()) !== realpathSync(__dirname)) {
-  let consumerPlaywright;
-  try { consumerPlaywright = realpathSync(consumerRequire.resolve('@playwright/test')); } catch {}
-  const presetPlaywright = realpathSync(require.resolve('@playwright/test'));
-  const relative = path.relative(path.join(realpathSync(process.cwd()), 'node_modules'), presetPlaywright);
-  if (presetPlaywright !== consumerPlaywright || relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error('@testbed/playwright resolved a separate Playwright instance. Install @playwright/test in your project, then run /home/dsutton/testbed/presets/playwright/install.sh <projectDir>. This sets install-links=true in .npmrc and reinstalls the preset as a copy so the consumer peer is shared.');
+const { realpathSync, readFileSync } = require('node:fs');
+// Duplicate-Playwright detection. Deliberately independent of process.cwd(): Playwright may be run
+// from the repo root with -c, from a subdirectory, or from a workspace member with a hoisted install.
+const within = (parent, child) => { const rel = path.relative(parent, child); return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel); };
+// Nearest enclosing package directory (optionally the first whose name matches).
+function packageRoot(file, name) {
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+    try {
+      const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+      if (!name || pkg.name === name) return dir;
+    } catch {}
+    if (path.dirname(dir) === dir) return null;
   }
+}
+function duplicatePlaywright() {
+  const presetPlaywright = realpathSync(require.resolve('@playwright/test'));
+  // The CLI that is actually running (the main process; workers run playwright's process.js and are skipped).
+  let running = null;
+  try {
+    const owner = process.argv[1] && packageRoot(realpathSync(process.argv[1]), null);
+    if (owner && JSON.parse(readFileSync(path.join(owner, 'package.json'), 'utf8')).name === '@playwright/test') running = owner;
+  } catch {}
+  // Developing this package itself (a script of the preset, not its dependencies, is the entry point).
+  try {
+    const own = realpathSync(__dirname);
+    const entry = process.argv[1] && realpathSync(process.argv[1]);
+    if (entry && within(own, entry) && !within(path.join(own, 'node_modules'), entry)) return false;
+  } catch {}
+  if (running) return running !== packageRoot(presetPlaywright, '@playwright/test');
+  // Otherwise: the preset resolved a private copy inside its own directory.
+  return within(realpathSync(__dirname), presetPlaywright);
+}
+if (duplicatePlaywright()) {
+  throw new Error('@testbed/playwright resolved a separate Playwright instance. Install @playwright/test in your project, then run /home/dsutton/testbed/presets/playwright/install.sh <projectDir>. This sets install-links=true in .npmrc and reinstalls the preset as a copy so the consumer peer is shared.');
 }
 const { test: base, expect, devices } = require('@playwright/test');
 const AxeModule = require('@axe-core/playwright');
