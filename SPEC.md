@@ -1,0 +1,211 @@
+# Testbed — shared local test environment (v1 spec)
+
+This is the contract every component builds against. If you need to deviate, write the
+deviation into this file in the same change and explain why.
+
+## Goals
+
+- Any project on this machine opts in by adding one `testbed.yaml` at its repo root.
+- `tb` brings up an **isolated** environment per (project, worktree/branch): its own
+  Compose project, its own host ports, its own hostname. Parallel T3 threads on different
+  worktrees of the same repo must never collide.
+- Shared, reusable pieces live here: service modules, a Playwright preset, reporting.
+- Agents (Claude, Codex, T3) can drive everything non-interactively (`--json` output).
+
+## Machine constraints (do not violate)
+
+- Ports 80/443 belong to Coolify's proxy; many 7000–9999 ports are in use by homelab
+  services. Never touch or stop existing containers that tb did not create.
+- Testbed router listens on **127.0.0.1:8700**. Allocated host ports come from
+  **21000–21999**.
+- Everything tb creates in Docker carries label `dev.testbed.managed=true` and
+  `dev.testbed.slug=<slug>`; Compose project names are prefixed `tb-`.
+- Default limit of **4 concurrently running envs** (configurable), since RAM is shared
+  with the homelab.
+- No sudo. User-level installs only (`~/.local/bin`).
+
+## Layout
+
+```
+bin/tb                       executable shim -> node cli/src/main.mjs
+cli/                         Node 22 ESM, minimal deps (yaml). No build step.
+  src/main.mjs               arg parsing + command dispatch
+  src/...                    manifest, slug, ports, state, compose, router, runner modules
+  test/                      node:test unit tests (`node --test`)
+modules/<name>/module.yml    reusable service definitions (see "Modules")
+router/                      Caddy-based router (host network, 127.0.0.1:8700)
+presets/playwright/          npm package "@testbed/playwright"
+reporting/                   result aggregation + HTML dashboard (Allure + own summary)
+dagger/                      Dagger module for containerized CI-parity runs
+skills/testbed/SKILL.md      agent instructions (installed to ~/.claude/skills/testbed)
+examples/hello-app/          tiny self-test project exercising every feature
+docs/                        human docs
+reports/                     generated output (gitignored except index)
+```
+
+## Identity: slug, hostname, compose project
+
+- `name` comes from the manifest.
+- `branch` = `git rev-parse --abbrev-ref HEAD` in the project dir (detached → short sha).
+- `slug` = `name` if branch is `main`/`master`, else `name--<branch>` with the branch
+  lowercased, non-alphanumerics → `-`, trimmed, max 40 chars (append 6-char sha1 of the
+  full worktree path if truncated or on collision with a different worktree path).
+- Compose project: `tb-<slug>`. Hostname for app `<app>`: primary app →
+  `<slug>.localhost`, others → `<app>.<slug>.localhost`. Full URL
+  `http://<host>:8700`. Direct URL `http://127.0.0.1:<port>` is always also reported.
+
+## State
+
+`$XDG_STATE_HOME/testbed` (default `~/.local/state/testbed`):
+
+- `envs/<slug>.json`: `{ slug, name, projectDir, branch, composeProject, ports:{key:port},
+  apps:{name:{pid?, port, url, directUrl, logFile}}, services:{name:{port?, ...}},
+  status, createdAt, updatedAt }`
+- `logs/<slug>/<app>.log`
+- `ports.lock` — allocation must be safe against two `tb up` processes at once
+  (use an exclusive lockfile with retry).
+
+User config (optional) `~/.config/testbed/config.yaml`:
+`{ maxEnvs: 4, portRange: [21000, 21999], routerPort: 8700, reportsDir: ~/testbed/reports }`.
+
+## Manifest: `testbed.yaml`
+
+```yaml
+version: 1
+name: uplift                     # required, [a-z0-9-]+
+
+services:                        # shared modules from ~/testbed/modules (optional)
+  postgres: { version: "16", db: lifeguide, user: lifeguide, password: lifeguide }
+  redis: {}
+  mailpit: {}
+
+compose:                         # optional: reuse the project's own compose file(s)
+  files: [docker-compose.yml]
+  expose:                        # compose service -> container port to route/allocate
+    backend: 8000
+    frontend: 3000
+  primary: frontend
+  env:                           # env injected into compose (interpolation vars)
+    NEXT_PUBLIC_API_URL: "{apps.backend.url}"
+
+apps:                            # host processes tb runs (optional, alt to compose)
+  web:
+    cwd: frontend
+    setup: npm ci                # run once per `tb up` before run (optional)
+    run: npm run dev -- -p {port}
+    health: /                    # HTTP path polled until 2xx/3xx (timeout 120s)
+    primary: true
+    env:
+      API_URL: "{apps.api.url}"
+      DATABASE_URL: "{services.postgres.url}"
+
+tests:                           # named suites
+  unit:   { cwd: backend, run: pytest -q }
+  e2e:    { cwd: frontend, run: npx playwright test, needs: up }
+  visual: { cwd: frontend, run: npx playwright test --project=visual, needs: up }
+```
+
+Rules:
+- `compose` and `apps` may coexist. Anything under `compose.expose` or `apps` is an
+  "app": gets a port, a hostname, a router route, and `{apps.<name>.url}`.
+- `needs: up` → `tb test` brings the env up first if it is not running.
+- Templating in any string: `{port}` (current app's port), `{slug}`,
+  `{apps.<n>.url|port|directUrl}`, `{services.<n>.<key>}`, `{env.<VAR>}`.
+  Unknown placeholders are an error.
+- Compose reuse: tb generates `.state/compose.override.yml` (under the env's state dir,
+  NOT in the project) that, per service: `container_name: !reset null`,
+  `ports: !reset []`, then publishes each `expose` service on `127.0.0.1:<alloc>:<cport>`,
+  adds the testbed labels, and sets `restart: "no"`. Project name `tb-<slug>` so volumes
+  and networks are namespaced automatically. Service modules are merged into the same
+  compose project.
+
+## Modules
+
+`modules/<name>/module.yml`:
+
+```yaml
+name: postgres
+description: PostgreSQL
+params: { version: "16", db: app, user: app, password: app }   # defaults
+ports: { main: 5432 }                # container ports that get a host allocation
+service:                             # compose service body; {params.x} and {ports.main}
+  image: postgres:{params.version}   # ({ports.x} = allocated HOST port)
+  environment: { POSTGRES_DB: "{params.db}", ... }
+  healthcheck: {...}
+  mem_limit: 512m
+outputs:                             # available as {services.postgres.<key>}
+  host: 127.0.0.1
+  port: "{ports.main}"
+  url: postgresql://{params.user}:{params.password}@127.0.0.1:{ports.main}/{params.db}
+  internalUrl: postgresql://{params.user}:{params.password}@postgres:5432/{params.db}
+```
+
+Ship v1 modules: postgres, redis, mongo, mailpit (smtp + ui; ui is routable as an app
+named `mailpit`), wiremock (mappings dir param), minio, k6 (run-only, profile `tools`).
+Every module must have a healthcheck and a mem_limit.
+
+## CLI (`tb`)
+
+All commands accept `-C <dir>` (default cwd, walk up to find `testbed.yaml`) and `--json`.
+Exit code 0 on success, non-zero on failure; `--json` prints exactly one JSON object.
+
+| command | behavior |
+|---|---|
+| `tb init` | detect stack, write a starter `testbed.yaml` (never overwrite) |
+| `tb up` | allocate ports, start modules+compose, start apps (detached, logs to file), wait for health, register routes. Idempotent. |
+| `tb down [--volumes]` | stop everything for this slug, free ports, remove routes |
+| `tb status` | this env; `tb ls` all envs (marks stale ones whose projectDir is gone) |
+| `tb url [app]` | print routed URL (and directUrl with `--direct`) |
+| `tb env` | print env vars a test process gets (`--shell` for `export` lines) |
+| `tb exec -- <cmd>` | run cmd with env injected |
+| `tb logs [app] [-f]` | tail app/compose logs |
+| `tb test [suite...]` | run suites (default all) sequentially, writing results (see Reporting); exit non-zero if any fail |
+| `tb report [--open]` | rebuild dashboard, print path(s) |
+| `tb gc` | down envs whose projectDir/worktree no longer exists |
+| `tb doctor` | check docker, compose ≥2.24, router, ports, mise/act/dagger presence |
+| `tb router up\|down\|reload` | manage router |
+| `tb ci [-- act args]` | run the project's GitHub Actions locally via `act` |
+| `tb dagger <fn>` | call testbed Dagger functions for this project |
+
+Env injected into tests/exec: `TB_SLUG`, `TB_PROJECT_DIR`, `TB_BASE_URL` (primary app routed
+URL), `TB_BASE_URL_DIRECT`, `TB_<APP>_URL` (uppercased, `-`→`_`), `TB_SERVICE_<NAME>_URL`,
+`TB_RUN_ID`, `TB_RESULTS_DIR`, `TB_ALLURE_RESULTS_DIR`, `TB_SUITE`.
+If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, commands run via
+`mise exec --`.
+
+## Reporting
+
+- `TB_RUN_ID` = `<UTC yyyymmdd-HHMMSS>-<4 hex>`.
+- Run dir: `<reportsDir>/runs/<slug>/<runId>/`; per suite `<suite>/` with `stdout.log`,
+  `result.json` = `{suite, status:"passed"|"failed"|"error", exitCode, durationMs,
+  startedAt, finishedAt}`, optional `junit.xml`, `allure-results/`, `playwright-report/`.
+- Run-level `run.json` = `{runId, slug, name, branch, commit, startedAt, finishedAt,
+  status, suites:[...result.json]}` and `summary.html` (self-contained, no external
+  assets, uses CSS vars `--foreground --background --success --destructive --muted`
+  with fallbacks, so it can be rendered inline in T3).
+- `reporting/` exposes `buildRunSummary(runDir)` and `buildDashboard(reportsDir)` (ESM),
+  and CLI `node reporting/src/cli.mjs run <runDir>|dashboard <reportsDir>`.
+  Dashboard = `<reportsDir>/index.html`: every project/slug, last N runs, pass/fail,
+  links to per-run summaries and Allure reports. Allure HTML generated per run when
+  `allure-results` exist and the `allure` CLI (Allure 3, npm `allure`) is available.
+- Retention: keep last 20 runs per slug.
+
+## Playwright preset (`@testbed/playwright`)
+
+- `defineTestbedConfig(overrides)` → Playwright config: `baseURL` from
+  `TB_BASE_URL` (fallback `http://127.0.0.1:3000`), `trace: 'retain-on-failure'`,
+  `screenshot: 'only-on-failure'`, `video: 'retain-on-failure'`, reporters: list +
+  html (into `TB_RESULTS_DIR/playwright-report` when set) + junit + allure-playwright
+  (when `TB_ALLURE_RESULTS_DIR` set). Projects: `chromium` (default), `firefox`/`webkit`
+  opt-in via `TB_BROWSERS`, and `visual` (matches `**/*.visual.spec.*`, fixed viewport,
+  `toHaveScreenshot` with sane maxDiffPixelRatio, animations disabled).
+- `test` fixture export extending Playwright's with `axe` (`await axe.check(page,
+  {disableRules})` fails on serious/critical violations and attaches the report) and
+  `mailpit` helper (fetch latest email to an address) when `TB_SERVICE_MAILPIT_URL` set.
+- Projects consume it via `"@testbed/playwright": "file:/home/dsutton/testbed/presets/playwright"`.
+
+## T3 / agent integration
+
+- `skills/testbed/SKILL.md`: how agents start envs, run tests, open the primary URL in the
+  T3 preview, and post `summary.html` via `html_render`.
+- `tb up --json` / `tb url --json` outputs are the agent interface; keep them stable.

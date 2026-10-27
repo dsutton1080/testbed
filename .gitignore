@@ -1,0 +1,7 @@
+node_modules/
+reports/runs/
+reports/allure*/
+.state/
+*.log
+test-results/
+playwright-report/
