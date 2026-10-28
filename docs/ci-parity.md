@@ -97,7 +97,9 @@ are printed in the function output.
 - Python (`python:3.12`), first match: `requirements/{test,development,dev,local}.txt`;
   `requirements.txt` plus `requirements-test.txt`/`requirements-dev.txt`; `uv.lock` (uv sync
   --frozen); `pyproject.toml` with `[project]` (`pip install -e '.[test,dev]' || pip install -e .`).
-- `@testbed/playwright` declared as `file:/home/dsutton/testbed/presets/playwright` is
+- New consumers vendor `@testbed/playwright` into their repo as described in
+  [onboarding](onboarding.md); normal dependency installation resolves that relative path.
+  Legacy `@testbed/playwright` declared as `file:/home/dsutton/testbed/presets/playwright` is
   satisfied by mounting the preset at that same absolute path (`tb dagger` passes it as
   `--preset`; direct calls default to the repo's preset), with `install-links=true`.
 
