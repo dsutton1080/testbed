@@ -19,7 +19,10 @@ import { validateManifest } from '../src/manifest.mjs';
 
 const FAKE_BIN = fileURLToPath(new URL('./fixtures/bin', import.meta.url));
 const stateUrl = new URL('../src/state.mjs', import.meta.url).href;
-const labels = slug => ({ 'dev.testbed.managed': 'true', 'dev.testbed.slug': slug });
+// Resource labels as tb writes them: slug + installation (state root). The
+// installation is only known once isolated() has set XDG_STATE_HOME, so
+// scenarios may be functions of the state root.
+const labels = (slug, root) => ({ 'dev.testbed.managed': 'true', 'dev.testbed.slug': slug, ...(root ? { 'dev.testbed.installation': root } : {}) });
 
 async function tempdir(prefix) { return fs.mkdtemp(path.join(os.tmpdir(), prefix)); }
 // Run fn with isolated state/config dirs and, optionally, a fake docker on PATH.
@@ -32,6 +35,7 @@ async function isolated(fn, { scenario, cfg } = {}) {
   await fs.writeFile(path.join(dir, 'config/testbed/config.yaml'), stringify({ routerName: 'testbed-router-unit', routerPort: 21994, routerAdminPort: 21995, reportsDir: path.join(dir, 'reports'), ...cfg }));
   const log = path.join(dir, 'docker.log');
   if (scenario) {
+    if (typeof scenario === 'function') scenario = scenario(path.join(dir, 'state/testbed'));
     await fs.writeFile(path.join(dir, 'scenario.json'), JSON.stringify(scenario));
     await fs.writeFile(log, '');
     Object.assign(process.env, { PATH: `${FAKE_BIN}:${process.env.PATH}`, FAKE_DOCKER_SCENARIO: path.join(dir, 'scenario.json'), FAKE_DOCKER_LOG: log });
@@ -101,10 +105,10 @@ test('ownership: a volume labelled for another slug is refused; owned resources 
   await assertResourcesOwned({ volumes: ['tb-app_postgres-data', 'tb-app_absent'], networks: ['tb-app_default'] }, 'app');
   await composeDown(composeState(dir, { volumes: ['tb-app_postgres-data'], networks: ['tb-app_default'] }), true);
   assert.ok((await calls()).some(c => c[0] === 'compose' && c.includes('down') && c.includes('--volumes')));
-}, { scenario: { volumes: [{ Name: 'tb-app_postgres-data', Labels: labels('app') }, { Name: 'tb-app_other', Labels: labels('other') }], networks: [{ Id: 'n1', Name: 'tb-app_default', Labels: labels('app') }] } }));
+}, { scenario: root => ({ volumes: [{ Name: 'tb-app_postgres-data', Labels: labels('app', root) }, { Name: 'tb-app_other', Labels: labels('other', root) }], networks: [{ Id: 'n1', Name: 'tb-app_default', Labels: labels('app', root) }] }) }));
 test('ownership: duplicate network names are all inspected; an unlabelled twin is refused', () => isolated(async () => {
   await assert.rejects(assertResourcesOwned({ networks: ['tb-app_default'] }, 'app'), /Refusing to use or remove network tb-app_default/);
-}, { scenario: { networks: [{ Id: 'n1', Name: 'tb-app_default', Labels: labels('app') }, { Id: 'n2', Name: 'tb-app_default', Labels: {} }, { Id: 'n3', Name: 'tb-app_default_x', Labels: {} }] } }));
+}, { scenario: root => ({ networks: [{ Id: 'n1', Name: 'tb-app_default', Labels: labels('app', root) }, { Id: 'n2', Name: 'tb-app_default', Labels: {} }, { Id: 'n3', Name: 'tb-app_default_x', Labels: {} }] }) }));
 test('ownership: legacy state without recorded names derives them from the base file', () => isolated(async ({ dir, calls }) => {
   await fs.writeFile(path.join(dir, 'compose.base.yml'), stringify({ services: {}, volumes: { 'redis-data': {} }, networks: { default: {} } }));
   await assert.rejects(composeDown(composeState(dir, undefined), true), /volume tb-app_redis-data/);
@@ -131,7 +135,7 @@ test('compose: modules + custom networks get a declared, labelled default networ
   assert.deepEqual(result.resources.networks.sort(), ['tb-netapp_backend', 'tb-netapp_default']);
   assert.deepEqual(result.resources.volumes, ['tb-netapp_redis-data']);
   const merged = JSON.parse((await command('docker', ['compose', '-p', 'tb-netapp', ...result.files.flatMap(f => ['-f', f]), 'config', '--format', 'json'])).stdout);
-  for (const kind of ['networks', 'volumes']) for (const [name, v] of Object.entries(merged[kind])) assert.deepEqual({ ...v.labels }, labels('netapp'), `${kind}.${name} labels`);
+  for (const kind of ['networks', 'volumes']) for (const [name, v] of Object.entries(merged[kind])) assert.deepEqual({ ...v.labels }, labels('netapp', path.join(dir, 'state/testbed')), `${kind}.${name} labels`);
 }));
 test('compose: network_mode rejection recommends a testbed compose file and host.docker.internal', () => isolated(async ({ dir }) => {
   await fs.writeFile(path.join(dir, 'compose.yml'), 'services:\n  api:\n    image: traefik/whoami\n    network_mode: host\n');
@@ -191,9 +195,19 @@ test('config: router name/ports are configurable only within safe values', () =>
     await fs.writeFile(file, stringify(bad));
     await assert.rejects(config(), /router/);
   }
+  // N7: a non-default state root may not claim the shared router identity.
+  const own = { routerName: 'testbed-router-unit', routerPort: 21994, routerAdminPort: 21995 };
+  for (const shared of [{}, { ...own, routerName: 'testbed-router' }, { ...own, routerPort: 8700 }, { ...own, routerAdminPort: 2719 }]) {
+    await fs.writeFile(file, stringify(shared));
+    await assert.rejects(config(), /is not the default .*must not use the shared router/s);
+  }
+  // The default installation (read-only here: config() never writes) keeps the defaults.
   await fs.writeFile(file, '{}');
-  const d = await config();
-  assert.deepEqual([d.routerName, d.routerPort, d.routerAdminPort], ['testbed-router', 8700, 2719]);
+  const saved = process.env.XDG_STATE_HOME; delete process.env.XDG_STATE_HOME;
+  try {
+    const d = await config();
+    assert.deepEqual([d.routerName, d.routerPort, d.routerAdminPort], ['testbed-router', 8700, 2719]);
+  } finally { process.env.XDG_STATE_HOME = saved; }
 }));
 
 // ---- Finding 5: detached descendants ---------------------------------------

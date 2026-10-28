@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { config } from './state.mjs';
+import { config, withEnvLock, readState } from './state.mjs';
 import { identity, injectedEnv, templateContext, up, isRunning } from './environment.mjs';
 import { template, atomicJSON, command, exists, ROOT } from './util.mjs';
 import { runShell } from './runner.mjs';
@@ -25,9 +25,17 @@ export async function testSuites(projectDir, manifest, names = [], { install = f
   const suites = names.length ? names : Object.keys(manifest.tests || {});
   if (!suites.length) throw new Error('No test suites configured in testbed.yaml');
   for (const n of suites) if (!Object.hasOwn(manifest.tests || {}, n)) throw new Error(`Unknown test suite: ${n}`);
-  let info = await identity(projectDir, manifest);
-  let state = info.existing || { ...info, name: manifest.name, projectDir, apps: {}, services: {} };
+  const info = await identity(projectDir, manifest);
+  // Hold the env lifecycle lock for the whole run: a concurrent `tb down` or
+  // `tb up` of the same slug waits instead of tearing the env down mid-test.
+  return withEnvLock(info.slug, () => runSuites(projectDir, manifest, suites, install, info));
+}
+async function runSuites(projectDir, manifest, suites, install, info) {
+  // Re-read under the lock: another process may have changed it while we waited.
+  let state = (info.existing && await readState(info.slug)) || { ...info, name: manifest.name, projectDir, apps: {}, services: {} };
   if (suites.some(n => manifest.tests[n].needs === 'up') && !await isRunning(state)) state = await up(projectDir, manifest);
+  // URLs are injected only when the env is running (P8); TB_ENV_RUNNING says which.
+  const running = await isRunning(state);
   const cfg = await config();
   const startedAt = new Date().toISOString();
   const runId = `${startedAt.slice(0, 10).replaceAll('-', '')}-${startedAt.slice(11, 19).replaceAll(':', '')}-${randomBytes(2).toString('hex')}`;
@@ -37,7 +45,7 @@ export async function testSuites(projectDir, manifest, names = [], { install = f
   for (const suite of suites) {
     const suiteDir = path.join(runDir, suite);
     await fs.mkdir(path.join(suiteDir, 'allure-results'), { recursive: true });
-    const env = injectedEnv(state, { TB_RUN_ID: runId, TB_RESULTS_DIR: suiteDir, TB_ALLURE_RESULTS_DIR: path.join(suiteDir, 'allure-results'), TB_SUITE: suite });
+    const env = injectedEnv(state, { TB_RUN_ID: runId, TB_RESULTS_DIR: suiteDir, TB_ALLURE_RESULTS_DIR: path.join(suiteDir, 'allure-results'), TB_SUITE: suite }, running);
     const context = { ...templateContext(state), env };
     const started = Date.now();
     const result = { suite, status: 'error', exitCode: 1, durationMs: 0, startedAt: new Date(started).toISOString(), finishedAt: null };

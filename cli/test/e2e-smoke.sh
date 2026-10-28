@@ -22,7 +22,10 @@ mkdir -p "$XDG_CONFIG_HOME/testbed"
 printf 'reportsDir: %s/reports\nrouterName: %s\nrouterPort: %s\nrouterAdminPort: %s\n' "$scratch" "$router_name" "$router_port" "$router_admin" > "$XDG_CONFIG_HOME/testbed/config.yaml"
 shared_config() { curl -s --max-time 3 http://127.0.0.1:2719/config/ || true; }
 shared_before="$(shared_config)"
-trap_volume=tb-tb-smoke_redis-data
+# Non-default installations prefix the compose project with a hash of the state root.
+project="$(node --input-type=module -e 'import { composeProjectName } from "'"$root"'/cli/src/state.mjs"; console.log(composeProjectName("tb-smoke"))')"
+case "$project" in tb-[0-9a-f]*-tb-smoke) ;; *) echo "unexpected compose project $project" >&2; exit 1;; esac
+trap_volume="${project}_redis-data"
 created_trap=0
 cleanup() {
   result=$?
@@ -52,7 +55,11 @@ if "$tb" -C "$fixture" up --json > "$scratch/trap.json" 2>/dev/null; then
 fi
 grep -q "Refusing to use or remove volume $trap_volume" "$scratch/trap.json"
 docker volume inspect "$trap_volume" >/dev/null
-"$tb" -C "$fixture" down --volumes --json > /dev/null 2>&1 || true
+# The refused up released its reservation and plain down is not blocked by it.
+"$tb" -C "$fixture" status --json > "$scratch/refused-status.json"
+node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1])); if (s.status !== "stopped" || Object.keys(s.ports||{}).length) { console.error(s); process.exit(1); }' "$scratch/refused-status.json"
+"$tb" -C "$fixture" down --json > /dev/null
+if "$tb" -C "$fixture" down --volumes --json > /dev/null 2>&1; then echo 'down --volumes accepted a foreign volume' >&2; exit 1; fi
 docker volume inspect "$trap_volume" >/dev/null   # still there after down --volumes
 docker volume rm "$trap_volume" >/dev/null
 created_trap=0
@@ -75,10 +82,13 @@ const assert = require('node:assert/strict'), fs = require('node:fs');
 const a = JSON.parse(fs.readFileSync(process.argv[2])), b = JSON.parse(fs.readFileSync(process.argv[3]));
 assert.deepEqual(a.ports, b.ports); assert.equal(a.apps.web.pid, b.apps.web.pid);
 NODE
-project="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).composeProject)' "$scratch/up.json")"
+[ "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).composeProject)' "$scratch/up.json")" = "$project" ]
 for v in "${project}_redis-data"; do
-  [ "$(docker volume inspect -f '{{index .Labels "dev.testbed.managed"}}/{{index .Labels "dev.testbed.slug"}}' "$v")" = "true/tb-smoke" ]
+  [ "$(docker volume inspect -f '{{index .Labels "dev.testbed.managed"}}/{{index .Labels "dev.testbed.slug"}}/{{index .Labels "dev.testbed.installation"}}' "$v")" = "true/tb-smoke/$XDG_STATE_HOME/testbed" ]
 done
+# Anonymous volumes (whoami's /anon-cache) must not leak past down.
+anon_volumes="$(docker ps -q --filter "label=com.docker.compose.project=$project" | xargs docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' | tr ' ' '\n' | grep -v '_redis-data$' | grep . || true)"
+[ -n "$anon_volumes" ] || { echo 'expected anonymous volumes in the smoke project' >&2; exit 1; }
 [ "$(docker network inspect -f '{{index .Labels "dev.testbed.managed"}}/{{index .Labels "dev.testbed.slug"}}' "${project}_default")" = "true/tb-smoke" ]
 [ "$(docker inspect -f '{{index .Config.Labels "dev.testbed.installation"}}' "$router_name")" = "$XDG_STATE_HOME/testbed" ]
 web_port="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).apps.web.port)' "$scratch/up.json")"
@@ -109,6 +119,9 @@ if kill -0 "$escaped" 2>/dev/null && ! grep -q '^[^)]*) Z' "/proc/$escaped/stat"
   echo "Detached descendant $escaped survived tb down" >&2; exit 1
 fi
 ! docker volume inspect "${project}_redis-data" >/dev/null 2>&1
+for v in $anon_volumes; do
+  if docker volume inspect "$v" >/dev/null 2>&1; then echo "anonymous volume $v leaked past tb down" >&2; exit 1; fi
+done
 code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" "http://127.0.0.1:$router_port/")"
 [ "$code" = 404 ]
 "$tb" router down --json > /dev/null
@@ -121,4 +134,4 @@ if [ "$shared_before" != "$shared_after" ]; then
 fi
 trap - EXIT
 rm -rf "$scratch"
-printf 'E2E smoke: PASS (unlabelled volume refused+kept, idempotent up, labelled volume/network/router, routed/direct HTTP, Redis, test reports, setsid descendant killed, down, shared router untouched)\n'
+printf 'E2E smoke: PASS (unlabelled volume refused+kept, refused up released ports, idempotent up, labelled volume/network/router, routed/direct HTTP, Redis, test reports, setsid descendant killed, anonymous volumes removed, down, shared router untouched)\n'

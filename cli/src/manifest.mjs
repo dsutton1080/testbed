@@ -20,12 +20,25 @@ export function validateManifest(m) {
       if (value.primary !== undefined && typeof value.primary !== 'boolean') fail(`${key}.${name}.primary must be boolean`);
       if (key === 'tests' && value.needs !== undefined && value.needs !== 'up') fail(`${key}.${name}.needs must be up`);
       if (key === 'tests' && value.install !== undefined && (typeof value.install !== 'string' || !value.install.trim())) fail(`${key}.${name}.install must be a nonempty string`);
+      // Container image for `tb dagger` runs of this suite.
+      if (key === 'tests' && value.image !== undefined && (typeof value.image !== 'string' || !value.image.trim() || /\s/.test(value.image))) fail(`${key}.${name}.image must be a container image reference (nonempty string without spaces)`);
     }
   }
   if (m.compose !== undefined) {
     if (!object(m.compose) || !Array.isArray(m.compose.files) || !m.compose.files.length || m.compose.files.some(f => typeof f !== 'string')) fail('compose.files must be a nonempty list');
     if (m.compose.expose !== undefined && !object(m.compose.expose)) fail('compose.expose must be a mapping');
     if (m.compose.env !== undefined && !object(m.compose.env)) fail('compose.env must be a mapping');
+    // serviceEnv: { <service>: { VAR: value } } -> container `environment:`.
+    if (m.compose.serviceEnv !== undefined) {
+      if (!object(m.compose.serviceEnv)) fail('compose.serviceEnv must be a mapping of service -> { VAR: value }');
+      for (const [service, vars] of Object.entries(m.compose.serviceEnv)) {
+        if (!object(vars)) fail(`compose.serviceEnv.${service} must be a mapping of VAR: value`);
+        for (const [k, v] of Object.entries(vars)) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) fail(`compose.serviceEnv.${service}.${k} is not a valid variable name`);
+          if (!['string', 'number', 'boolean'].includes(typeof v)) fail(`compose.serviceEnv.${service}.${k} must be a string, number or boolean`);
+        }
+      }
+    }
     for (const [name, entry] of Object.entries(m.compose.expose || {})) {
       // Either a container port, or { port, health } where health is an HTTP
       // path or false (rely only on the Docker healthcheck).
@@ -41,8 +54,8 @@ export function validateManifest(m) {
   }
   if (m.dagger !== undefined) {
     if (!object(m.dagger)) fail('dagger must be a mapping');
-    for (const key of Object.keys(m.dagger)) if (key !== 'ignore') fail(`dagger.${key} is not supported`);
-    if (m.dagger.ignore !== undefined && (!Array.isArray(m.dagger.ignore) || m.dagger.ignore.some(p => typeof p !== 'string'))) fail('dagger.ignore must be a list of strings');
+    for (const key of Object.keys(m.dagger)) if (!['ignore', 'include'].includes(key)) fail(`dagger.${key} is not supported`);
+    for (const key of ['ignore', 'include']) if (m.dagger[key] !== undefined && (!Array.isArray(m.dagger[key]) || m.dagger[key].some(p => typeof p !== 'string'))) fail(`dagger.${key} must be a list of strings`);
   }
   const primaryCount = Object.values(m.apps || {}).filter(a => a.primary).length + (m.compose?.primary ? 1 : 0);
   if (primaryCount > 1) fail('only one primary app is allowed');

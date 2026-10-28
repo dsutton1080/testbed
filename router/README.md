@@ -12,5 +12,8 @@ Unknown hosts return 404. Neither automatic HTTPS nor ports 80/443 are enabled.
 The CLI refuses to adopt an existing container without both ownership labels, and
 refuses to reload or remove a router whose `dev.testbed.installation` label (or, for
 older routers, mounted `<stateRoot>/router` directory) names a different state
-directory. Separate installations configure `routerName`, `routerPort` and
-`routerAdminPort` in `config.yaml`.
+directory. Separate installations (any state root other than `~/.local/state/testbed`) must
+configure a non-default `routerName`, `routerPort` and `routerAdminPort` in
+`config.yaml`; tb refuses to run with the shared router's name or ports there. The
+router is started only by `tb up` of an environment with apps and is never removed
+by `tb down`; use `tb router down` explicitly.

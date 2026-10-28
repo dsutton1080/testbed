@@ -56,22 +56,40 @@ reports/                     generated output (gitignored except index)
 
 ## State
 
-`$XDG_STATE_HOME/testbed` (default `~/.local/state/testbed`):
+`$XDG_STATE_HOME/testbed` (default `~/.local/state/testbed`; a relative `XDG_STATE_HOME` or
+`XDG_CONFIG_HOME` is ignored, per the XDG spec). This directory is the **installation**:
 
 - `envs/<slug>.json`: `{ slug, name, projectDir, branch, composeProject, ports:{key:port},
   apps:{name:{pid?, port, url, directUrl, logFile}}, services:{name:{port?, ...}},
-  status, createdAt, updatedAt }`
+  status, createdAt, updatedAt, lastError? }`. After a successful `down`, `ports` and
+  `services` are `{}` and apps keep only `{kind, logFile}` (no port/url).
 - `logs/<slug>/<app>.log`
-- `ports.lock` — allocation must be safe against two `tb up` processes at once
-  (use an exclusive lockfile with retry).
+- `ports.lock` — global lock held only while checking `maxEnvs`, allocating ports and
+  persisting the reservation (never during builds, container starts or health checks).
+- `locks/<slug>.lock` — per-environment lifecycle lock: `up`, `down` and `test` of one slug
+  serialize (a `tb test` run holds it throughout); different slugs run in parallel. Locks
+  are re-entrant within one process (`tb test` → `up`).
+- A failed `up` that started nothing (e.g. refused by an ownership check) releases its
+  reservation (`status: stopped`). An `up` that finds non-`stopped` state which is not
+  running (e.g. from a dead session) prints a notice to stderr, cleans up, resets
+  `createdAt` and returns `"recovered": true`.
+- Installation identity: every Docker resource tb creates (containers, volumes, networks,
+  router, helper containers) carries `dev.testbed.installation=<stateRoot>`. A resource is
+  owned only if managed+slug+installation match; a missing installation label is accepted
+  only by the default installation (resources from before the label existed). Non-default
+  installations use Compose project `tb-<8-hex sha256(stateRoot)>-<slug>` (see Deviations)
+  and never allocate ports reserved in the default installation's state (when readable).
 
 User config (optional) `~/.config/testbed/config.yaml`:
 `{ maxEnvs: 4, portRange: [21000, 21999], routerName: testbed-router, routerPort: 8700,
 routerAdminPort: 2719, reportsDir: ~/testbed/reports }`. `routerName` must match
 `testbed-router[-x]`; router ports must be 8700/2719 or inside 21000–21999 (the allocator
-never hands them out). The router carries `dev.testbed.installation=<stateRoot>` and tb
+never hands them out). A non-default state root must use a non-default `routerName` AND
+non-default `routerPort`/`routerAdminPort`; tb refuses otherwise, so a scratch installation
+can never claim `testbed-router` on 8700/2719 while the real router is absent. The router carries `dev.testbed.installation=<stateRoot>` and tb
 refuses to reload/remove a router belonging to another state root. Locks (`ports.lock`,
-`router.lock`, `act.lock`) are kernel `flock` locks released when the holder dies.
+`locks/<slug>.lock`, `router.lock`, `act.lock`) are kernel `flock` locks released when the
+holder dies.
 
 ## Manifest: `testbed.yaml`
 
@@ -90,8 +108,10 @@ compose:                         # optional: reuse the project's own compose fil
     backend: { port: 8000, health: /health }   # or just a port number
     frontend: 3000
   primary: frontend
-  env:                           # env injected into compose (interpolation vars)
+  env:                           # Compose INTERPOLATION vars only (${VAR} in the files)
     NEXT_PUBLIC_API_URL: "{apps.backend.url}"
+  serviceEnv:                    # CONTAINER environment, per compose service
+    backend: { REDIS_URL: "{services.redis.internalUrl}", DEBUG: "1" }
 
 apps:                            # host processes tb runs (optional, alt to compose)
   web:
@@ -105,12 +125,30 @@ apps:                            # host processes tb runs (optional, alt to comp
       DATABASE_URL: "{services.postgres.url}"
 
 tests:                           # named suites
-  unit:   { cwd: backend, run: pytest -q }
+  unit:   { cwd: backend, run: pytest -q, install: "pip install -r requirements.txt", image: "python:3.12" }
   e2e:    { cwd: frontend, run: npx playwright test, needs: up }
   visual: { cwd: frontend, run: npx playwright test --project=visual, needs: up }
 ```
 
 Rules:
+- `compose.env` vs `compose.serviceEnv`: `compose.env` is passed only to Compose's
+  variable interpolation (it changes `${VAR}` references in the compose files and never
+  reaches a container by itself). `compose.serviceEnv.<service>.<VAR>` is written by tb
+  into its generated override as that service's `environment:` (merged over the file's
+  own environment, tb's value wins). Values are templated, then `$`-escaped (literal data,
+  never interpolated). Naming a service that is not in the compose files is an error.
+- `up` reports success only when every expected compose service (all services not behind a
+  profile) is running, and `healthy` if it has a Docker healthcheck; a service that exited
+  with code 0 counts as a completed one-shot. Timeout 180 s, or immediately when a service
+  exits non-zero; the error names the services and includes a compose log tail.
+  `composeRunningServices` / `composeServices` in `up` and `status` reflect live containers.
+- Anonymous volumes nested under a bind mount of a project directory (e.g.
+  `./frontend:/app` + `/app/.next`) make Docker create root-owned mountpoints in the
+  project. `up` records which of those host paths did not exist before the env was first
+  created; `down` removes each one that is still an empty, root-owned real directory inside
+  the project (see Deviations). Non-empty or pre-existing paths are never touched.
+- Suite `image:` (optional string): container image for `tb dagger` runs of that suite.
+  Top-level `dagger: { ignore: [glob], include: [glob] }` (both optional string lists).
 - `compose` and `apps` may coexist. Anything under `compose.expose` or `apps` is an
   "app": gets a port, a hostname, a router route, and `{apps.<name>.url}`.
 - `compose.expose.<svc>` is a container port, or `{ port, health }` where `health` is an
@@ -153,6 +191,10 @@ outputs:                             # available as {services.postgres.<key>}
 Ship v1 modules: postgres, redis, mongo, mailpit (smtp + ui; ui is routable as an app
 named `mailpit`), wiremock (mappings dir param), minio, k6 (run-only, profile `tools`).
 Every module must have a healthcheck and a mem_limit.
+postgres mounts its named volume at `/var/lib/postgresql` with
+`PGDATA=/var/lib/postgresql/<version>/docker` (the postgres:18 layout; 18+ refuses a mount at
+`/var/lib/postgresql/data`). Data in volumes created by older tb versions (mounted at
+`.../data`) is not migrated; such envs start with an empty cluster.
 
 ## CLI (`tb`)
 
@@ -162,9 +204,9 @@ Exit code 0 on success, non-zero on failure; `--json` prints exactly one JSON ob
 | command | behavior |
 |---|---|
 | `tb init` | detect stack, write a starter `testbed.yaml` (never overwrite) |
-| `tb up` | allocate ports, start modules+compose, start apps (detached, logs to file), wait for health, register routes. Idempotent. |
-| `tb down [--volumes]` | stop everything for this slug, free ports, remove routes |
-| `tb status` | this env; `tb ls` all envs (marks stale ones whose projectDir is gone) |
+| `tb up` | allocate ports, start modules+compose, start apps (detached, logs to file), wait for health, register routes. Idempotent. Starts the router only if the env has apps. |
+| `tb down [--volumes]` | stop everything for this slug (containers with their anonymous volumes; named volumes only with `--volumes`), free ports, remove routes. Never removes the shared router. Plain `down` checks container/network ownership only. |
+| `tb status` | this env with live `running`/`composeRunningServices`; `tb ls [--project] [--running]` all envs (`--project`: only envs whose name matches the manifest found from cwd/`-C`). Envs whose projectDir is gone, or whose state says running/starting while nothing is alive, get `stale: true` + `staleReason`. |
 | `tb url [app]` | print routed URL (and directUrl with `--direct`) |
 | `tb env` | print env vars a test process gets (`--shell` for `export` lines) |
 | `tb exec -- <cmd>` | run cmd with env injected |
@@ -172,14 +214,17 @@ Exit code 0 on success, non-zero on failure; `--json` prints exactly one JSON ob
 | `tb test [suite...]` | run suites (default all) sequentially, writing results (see Reporting); exit non-zero if any fail |
 | `tb report [--open]` | rebuild dashboard, print path(s) |
 | `tb gc` | down envs whose projectDir/worktree no longer exists |
-| `tb doctor` | check docker, compose ≥2.24, router, ports, mise/act/dagger presence |
+| `tb doctor` | check docker, compose ≥2.24, router, ports, mise/act/dagger presence; if `<dir>/vendor/testbed-playwright` exists, run `presets/playwright/check-drift.sh <dir>` (skipped if absent) and report drift as a warning |
 | `tb router up\|down\|reload` | manage router |
 | `tb ci [-- act args]` | run the project's GitHub Actions locally via `act` |
 | `tb dagger <fn>` | call testbed Dagger functions for this project |
 
-Env injected into tests/exec: `TB_SLUG`, `TB_PROJECT_DIR`, `TB_BASE_URL` (primary app routed
-URL), `TB_BASE_URL_DIRECT`, `TB_<APP>_URL` (uppercased, `-`→`_`), `TB_SERVICE_<NAME>_URL`,
-`TB_RUN_ID`, `TB_RESULTS_DIR`, `TB_ALLURE_RESULTS_DIR`, `TB_SUITE`.
+Env injected into tests/exec: `TB_SLUG`, `TB_PROJECT_DIR`, `TB_ENV_RUNNING` (`1`/`0`),
+`TB_BASE_URL` (primary app routed URL), `TB_BASE_URL_DIRECT`, `TB_<APP>_URL` (uppercased,
+`-`→`_`), `TB_SERVICE_<NAME>_URL`, `TB_RUN_ID`, `TB_RESULTS_DIR`, `TB_ALLURE_RESULTS_DIR`,
+`TB_SUITE`. The URL variables (`TB_BASE_URL*`, `TB_<APP>_URL`, `TB_SERVICE_*_URL`) are set
+only when the env is actually running (`TB_ENV_RUNNING=1`); otherwise they are omitted,
+including copies inherited from the caller's environment.
 If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, commands run via
 `mise exec --`.
 
@@ -281,5 +326,23 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   `presets/playwright/check-drift.sh <projectDir>` exits 1 on drift, 2 if not installed, and
   `tb doctor` calls it; (3) `install-links=true` also applies to the project's other `file:` deps.
   Duplicate-Playwright detection is cwd-independent.
+- **Compose project for non-default installations** is `tb-<8-hex hash of stateRoot>-<slug>`,
+  not `tb-<slug>` (Identity section): two installations (e.g. a scratch `XDG_STATE_HOME`
+  and the real one) running the same project must never share a Compose project, which
+  previously let one recreate and delete the other's containers. The default installation
+  keeps `tb-<slug>`. Existing envs keep the `composeProject` recorded in their state.
+- **Root-owned mountpoint cleanup** (`down`) runs `rmdir` in a throwaway container
+  (`alpine:3.22`, `--rm --network none`, labelled `dev.testbed.managed=true`, slug and
+  installation) with only the parent directory bind-mounted, because the user cannot
+  remove root-owned directories and tb never uses sudo. `rmdir` cannot remove content.
+- **Host-process cleanup limits.** With a systemd user manager, apps run in a transient
+  scope; `down` stops the unit and, if the user bus is unreachable, kills the recorded
+  scope cgroup (`cgroup.kill`) and treats the bus error as a warning when nothing is left.
+  Missing `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` are filled from `/run/user/$UID/bus`.
+  Without systemd (`TB_NO_SYSTEMD=1` or no user manager), tb attributes processes by
+  inherited `TB_PROCESS_TOKEN`, by the supervisor's session (while it is alive) and by
+  parent-PID lineage from those. A process that drops the token (`env -i`), leaves the
+  session (`setsid`) AND whose parent already exited cannot be attributed and is not killed;
+  tb verifies only what it can attribute.
 - **minio module** uses the community `pgsty/minio` image: upstream `minio/minio` and
   `quay.io/minio/minio` images are no longer pullable (checked 2026-10-27).

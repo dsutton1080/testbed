@@ -5,10 +5,10 @@ import { pathToFileURL } from 'node:url';
 import { stringify } from 'yaml';
 import { findProject, readManifest } from './manifest.mjs';
 import { config, listStates } from './state.mjs';
-import { identity, up, down, injectedEnv, templateContext, listEnvs, gc, isRunning } from './environment.mjs';
+import { identity, up, down, injectedEnv, listEnvs, gc, isRunning, liveStatus } from './environment.mjs';
 import { testSuites, reportAll } from './reports.mjs';
 import { routerAction, routerStatus } from './router.mjs';
-import { command, available, exists, template, shellQuote } from './util.mjs';
+import { command, available, exists, shellQuote, ROOT } from './util.mjs';
 import { runShell, systemdAvailable } from './runner.mjs';
 import { composeArgs } from './compose.mjs';
 import { isPortFree } from './ports.mjs';
@@ -46,7 +46,7 @@ async function init(projectDir) {
   try { await fs.writeFile(file, stringify(manifest), { flag: 'wx' }); } catch (e) { if (e.code === 'EEXIST') throw new Error('testbed.yaml already exists; refusing to overwrite'); throw e; }
   return { projectDir, file, manifest };
 }
-async function doctor() {
+async function doctor(projectDir) {
   const checks = {};
   const cfg = await config();
   for (const bin of ['docker', 'flock', 'mise', 'act', 'dagger']) checks[bin] = { installed: await available(bin), required: ['docker', 'flock'].includes(bin) };
@@ -68,17 +68,36 @@ async function doctor() {
   for (let port = cfg.portRange[0]; port <= cfg.portRange[1]; port++) if (!reservations.has(port) && await isPortFree(port)) { firstFree = port; break; }
   checks.ports = { range: cfg.portRange, reserved: reservations.size, firstFree, ok: firstFree !== null };
   checks.routerPorts = { name: cfg.routerName, http: { port: cfg.routerPort, free: await isPortFree(cfg.routerPort) }, admin: { port: cfg.routerAdminPort, free: await isPortFree(cfg.routerAdminPort) } };
+  checks.playwrightVendor = await playwrightDrift(projectDir);
   const ok = !!checks.docker.running && !!checks.compose?.ok && checks.ports.ok && checks.flock.installed;
-  return { checks, ok, exitCode: ok ? 0 : 1 };
+  // Vendored preset drift is a project warning, not a machine-readiness failure.
+  const warnings = checks.playwrightVendor.checked && !checks.playwrightVendor.ok ? [`vendor/testbed-playwright: ${checks.playwrightVendor.output || `check-drift exit ${checks.playwrightVendor.exitCode}`}`] : [];
+  for (const w of warnings) console.error(`Warning: ${w}`);
+  return { checks, ok, warnings, exitCode: ok ? 0 : 1 };
 }
-const help = `tb <init|up|down|status|ls|url|env|exec|logs|test|report|gc|doctor|router|ci|dagger>\nAll commands: -C <dir> --json\ndown [--volumes]; url [app] [--direct]; env [--shell]; exec -- <cmd>\nlogs [app] [-f]; test [suite...] [--install]; report [--open]; router up|down|reload`;
+// A project with a vendored @testbed/playwright copy: compare it with the
+// current preset via presets/playwright/check-drift.sh (0 ok, 1 drift, 2 missing).
+async function playwrightDrift(dir) {
+  const vendored = path.join(dir, 'vendor/testbed-playwright');
+  if (!await exists(vendored)) return { checked: false, reason: 'no vendor/testbed-playwright in project' };
+  const script = path.join(ROOT, 'presets/playwright/check-drift.sh');
+  if (!await exists(script)) return { checked: false, vendored, reason: `${script} not installed` };
+  const r = await command('bash', [script, dir], { allowFailure: true });
+  const output = `${r.stdout}${r.stderr}`.trim();
+  return { checked: true, vendored, exitCode: r.code, drift: r.code === 1, ok: r.code === 0, output };
+}
+const help = `tb <init|up|down|status|ls|url|env|exec|logs|test|report|gc|doctor|router|ci|dagger>\nAll commands: -C <dir> --json\nls [--project] [--running]; down [--volumes]; url [app] [--direct]; env [--shell]; exec -- <cmd>\nlogs [app] [-f]; test [suite...] [--install]; report [--open]; router up|down|reload`;
 export async function dispatch(opts) {
   const { command: cmd, argv, json } = opts;
   if (['help', '--help', '-h'].includes(cmd)) return { help };
   if (cmd === 'init') return init(opts.projectDir);
-  if (cmd === 'ls') return { envs: await listEnvs() };
+  if (cmd === 'ls') {
+    // --project: only envs of the manifest found from cwd/-C (all its worktrees).
+    const name = argv.includes('--project') ? (await readManifest(await findProject(opts.projectDir))).name : undefined;
+    return { envs: await listEnvs({ name, running: argv.includes('--running') }) };
+  }
   if (cmd === 'gc') return gc();
-  if (cmd === 'doctor') return doctor();
+  if (cmd === 'doctor') return doctor(await findProject(opts.projectDir).catch(() => path.resolve(opts.projectDir)));
   if (cmd === 'router') return routerAction(argv[0]);
   if (cmd === 'report') return reportAll(argv.includes('--open'));
   if (!['up', 'down', 'status', 'url', 'env', 'exec', 'logs', 'test', 'ci', 'dagger'].includes(cmd)) throw new Error(`Unknown command: ${cmd}`);
@@ -88,9 +107,11 @@ export async function dispatch(opts) {
   const state = info.existing;
   if (cmd === 'up') return up(projectDir, manifest);
   if (cmd === 'down') return down(state, argv.includes('--volumes'));
-  if (cmd === 'status') return state ? { ...state, running: await isRunning(state), stale: !await exists(projectDir) } : { slug: info.slug, projectDir, status: 'stopped', running: false };
+  if (cmd === 'status') return state ? liveStatus(state, projectDir) : { slug: info.slug, projectDir, status: 'stopped', running: false };
   if (cmd === 'test') return testSuites(projectDir, manifest, argv.filter(a => !['--', '--install'].includes(a)), { install: argv.includes('--install') });
   const fallback = state || { slug: info.slug, name: manifest.name, branch: info.branch, projectDir, apps: {}, services: {} };
+  // URLs are only injected for a running env (TB_ENV_RUNNING=0 otherwise).
+  const running = !!state && await isRunning(state);
   if (['ci', 'dagger'].includes(cmd)) {
     let module;
     try { module = await import(`./commands/${cmd}.mjs`); }
@@ -100,7 +121,7 @@ export async function dispatch(opts) {
     let emitted = '';
     let exitCode;
     if (json) process.stdout.write = function (chunk, encoding, callback) { emitted += chunk.toString(); if (typeof encoding === 'function') encoding(); else callback?.(); return true; };
-    try { exitCode = await module.run({ projectDir, manifest, env: injectedEnv(fallback), argv, json }); }
+    try { exitCode = await module.run({ projectDir, manifest, env: injectedEnv(fallback, {}, running), argv, json }); }
     finally { process.stdout.write = originalWrite; }
     let detail = {};
     if (emitted.trim()) {
@@ -110,16 +131,16 @@ export async function dispatch(opts) {
     return { command: cmd, ...detail, exitCode: Number(exitCode) || 0 };
   }
   if (cmd === 'env') {
-    const env = Object.fromEntries(Object.entries(injectedEnv(fallback)).filter(([key]) => key.startsWith('TB_')));
+    const env = Object.fromEntries(Object.entries(injectedEnv(fallback, {}, running)).filter(([key]) => key.startsWith('TB_')));
     return { env, ...(argv.includes('--shell') ? { shell: Object.entries(env).map(([k, v]) => `export ${k}=${shellQuote(v)}`).join('\n') } : {}) };
   }
   if (cmd === 'exec') {
     const args = argv[0] === '--' ? argv.slice(1) : argv;
     if (!args.length) throw new Error('Usage: tb exec -- <cmd>');
-    const result = await runShell(projectDir, '.', args.map(shellQuote).join(' '), injectedEnv(fallback), json ? null : process.stdout);
+    const result = await runShell(projectDir, '.', args.map(shellQuote).join(' '), injectedEnv(fallback, {}, running), json ? null : process.stdout);
     return { exitCode: result.code, stdout: result.stdout, stderr: result.stderr };
   }
-  if (!state || !await isRunning(state)) throw new Error(`Environment ${info.slug} is not running; run tb up`);
+  if (!running) throw new Error(`Environment ${info.slug} is not running; run tb up`);
   if (cmd === 'url') {
     const name = argv.find(a => !a.startsWith('-')) || state.primary;
     const app = state.apps[name];

@@ -4,8 +4,13 @@ params: {version: "16", db: app, user: app, password: app}
 ports: {main: 5432}
 service:
   image: postgres:{params.version}
-  environment: {POSTGRES_DB: "{params.db}", POSTGRES_USER: "{params.user}", POSTGRES_PASSWORD: "{params.password}"}
-  volumes: ["postgres-data:/var/lib/postgresql/data"]
+  # postgres:18+ declares VOLUME /var/lib/postgresql and refuses a mount at
+  # /var/lib/postgresql/data. Mount the named volume at /var/lib/postgresql for
+  # every major and keep PGDATA inside it (18's own default layout,
+  # <major>/docker), so 16/17 also persist in the named volume rather than in
+  # the anonymous volume their image declares at /var/lib/postgresql/data.
+  environment: {POSTGRES_DB: "{params.db}", POSTGRES_USER: "{params.user}", POSTGRES_PASSWORD: "{params.password}", PGDATA: "/var/lib/postgresql/{params.version}/docker"}
+  volumes: ["postgres-data:/var/lib/postgresql"]
   healthcheck: {test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"'], interval: 2s, timeout: 3s, retries: 30}
   mem_limit: 512m
 outputs:

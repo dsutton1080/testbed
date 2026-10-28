@@ -5,3 +5,5 @@ services:
     ports: ["58000:80"]
     restart: always
     mem_limit: 32m
+    volumes:
+      - /anon-cache   # anonymous volume: tb down must remove it

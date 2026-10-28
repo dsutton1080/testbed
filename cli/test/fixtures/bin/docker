@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake `docker` for tests that would otherwise mutate the live homelab daemon.
 // Scenario JSON (FAKE_DOCKER_SCENARIO file): { containers: [{Id, Name, Config:{Labels}, State}],
-// volumes: [{Name, Labels}], networks: [{Id, Name, Labels}] }. Every invocation is
+// volumes: [{Name, Labels}], networks: [{Id, Name, Labels}], logs, failUp }. Every invocation is
 // appended as a JSON line to FAKE_DOCKER_LOG. Mutating commands only log.
 import fs from 'node:fs';
 const args = process.argv.slice(2);
@@ -35,5 +35,29 @@ if (a0 === 'network' && a1 === 'ls') {
   out(args.includes('-q') ? match.map(n => n.Id).join('\n') : match.map(n => `${n.Id} ${n.Name}`).join('\n'));
 }
 if (a0 === 'network' && a1 === 'inspect') out(args.slice(2).map(id => networks.find(n => n.Id === id)));
+// Read-only `compose ... config` is delegated to the real docker (REAL_DOCKER)
+// so prepareCompose can normalize files; nothing is created by it.
+if (a0 === 'compose' && args.includes('config') && process.env.REAL_DOCKER) {
+  const { spawnSync } = await import('node:child_process');
+  const r = spawnSync(process.env.REAL_DOCKER, args, { encoding: 'utf8' });
+  process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status ?? 1);
+}
+if (a0 === 'compose' && args.includes('logs')) out(s.logs || '');
+if (a0 === 'compose' && args.includes('up') && s.failUp) fail(s.failUp);
+// Lifecycle simulation: `compose up` (optionally slow) materializes s.onUp
+// containers; `compose rm|down` removes the project's containers.
+const save = next => fs.writeFileSync(process.env.FAKE_DOCKER_SCENARIO, JSON.stringify(next));
+const project = args[args.indexOf('-p') + 1];
+if (a0 === 'compose' && args.includes('up')) {
+  if (s.upDelayMs) await new Promise(r => setTimeout(r, s.upDelayMs));
+  const now = JSON.parse(fs.readFileSync(process.env.FAKE_DOCKER_SCENARIO, 'utf8'));
+  if (now.onUp) { now.containers = [...(now.containers || []), ...now.onUp]; delete now.onUp; save(now); }
+  process.exit(0);
+}
+if (a0 === 'compose' && (args.includes('rm') || args.includes('down'))) {
+  const now = JSON.parse(fs.readFileSync(process.env.FAKE_DOCKER_SCENARIO, 'utf8'));
+  now.containers = (now.containers || []).filter(c => c.Config?.Labels?.['com.docker.compose.project'] !== project);
+  save(now); process.exit(0);
+}
 // compose, rm, run, ...: record only.
 process.exit(0);
