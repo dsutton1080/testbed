@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, constants as osConstants } from 'node:os';
 import { join } from 'node:path';
 import { command, template, shellQuote } from '../util.mjs';
 import { loadModules } from '../modules.mjs';
@@ -112,11 +112,35 @@ export async function run({ projectDir, manifest, env = {}, argv = [], json = fa
     // Resolved params can hold passwords: hand them over as a 0600 file in a 0700 temp dir
     // (never on the command line, where `ps` shows it), deleted afterwards. A File argument also
     // keeps Dagger's call cache keyed on the content.
-    let tmp;
+    let tmp, child, cancelled, killTimer, settleCancellation;
+    const graceValue = Number(childEnv.TB_DAGGER_KILL_GRACE_MS);
+    const grace = Number.isFinite(graceValue) && graceValue > 0 ? graceValue : 10000;
+    const groupSignal = signal => {
+      if (child?.pid) try { process.kill(-child.pid, signal); } catch (e) { if (e.code !== 'ESRCH') throw e; }
+    };
+    const groupAlive = () => {
+      if (!child?.pid) return false;
+      try { process.kill(-child.pid, 0); return true; } catch { return false; }
+    };
+    const cancellation = new Promise(resolve => { settleCancellation = resolve; });
+    const handlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map(signal => [signal, () => {
+      // Install before creating the secret file: cancellation during an async filesystem
+      // operation must still reach finally, and must not launch Dagger afterwards.
+      if (cancelled) return;
+      cancelled = signal;
+      groupSignal(signal);
+      if (child) killTimer = setTimeout(() => {
+        groupSignal('SIGKILL');
+        settleCancellation();
+      }, grace);
+    }]);
+    for (const [signal, handler] of handlers) process.on(signal, handler);
+    let exitCode;
     try {
       const extra = [];
       if (Object.keys(services).length) {
         tmp = await mkdtemp(join(tmpdir(), 'tb-dagger-'));
+        if (cancelled) return finish(128 + osConstants.signals[cancelled]);
         const file = join(tmp, 'service-params.json');
         await writeFile(file, JSON.stringify(services), { mode: 0o600 });
         extra.push(`--service-params=${file}`);
@@ -124,18 +148,27 @@ export async function run({ projectDir, manifest, env = {}, argv = [], json = fa
       // With dagger.include the default ignore list is applied inside the function, so the
       // module needs the tree that was not filtered at upload time.
       if (manifest?.dagger?.include?.length) extra.push(`--full-source=${projectDir}`);
-      const exitCode = await new Promise((resolveCode, reject) => {
-        const child = spawn('dagger', ['-m', moduleDir, 'call', fn, `--source=${projectDir}`, `--preset=${presetDir}`, ...extra, ...args], {
-          cwd: projectDir, env: childEnv, stdio: ['inherit', json ? 'pipe' : 'inherit', 'inherit'],
+      if (cancelled) return finish(128 + osConstants.signals[cancelled]);
+      exitCode = await new Promise((resolveCode, reject) => {
+        child = spawn('dagger', ['-m', moduleDir, 'call', fn, `--source=${projectDir}`, `--preset=${presetDir}`, ...extra, ...args], {
+          detached: true, cwd: projectDir, env: childEnv, stdio: ['inherit', json ? 'pipe' : 'inherit', 'inherit'],
         });
         if (json) child.stdout.pipe(process.stderr);
         child.on('error', reject);
-        child.on('close', code => resolveCode(code ?? 1));
+        child.on('close', (code, signal) => resolveCode(code ?? (signal ? 128 + osConstants.signals[signal] : 1)));
       });
-      return finish(exitCode);
+      // A gracefully exiting leader can leave descendants behind (even with closed
+      // stdio). Keep the escalation timer alive until its entire group is gone.
+      if (cancelled && groupAlive()) await cancellation;
     } finally {
-      if (tmp) await rm(tmp, { recursive: true, force: true });
+      try {
+        if (tmp) await rm(tmp, { recursive: true, force: true });
+      } finally {
+        clearTimeout(killTimer);
+        for (const [signal, handler] of handlers) process.removeListener(signal, handler);
+      }
     }
+    return finish(cancelled ? 128 + osConstants.signals[cancelled] : exitCode);
   } catch (e) {
     const error = e.code === 'ENOENT' ? `${e.path ?? 'dagger'} is not installed. Install the Dagger CLI into ~/.local/bin and ensure Docker is available.` : e.message;
     if (!json) console.error(error);

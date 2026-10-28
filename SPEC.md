@@ -304,6 +304,10 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   `dagger call` gets literal values only. Modules the Dagger module lacks (all but postgres,
   redis, mongo) are skipped with a warning; only suites whose `env`/`run` reference
   `{services.<module>.*}` fail.
+- `tb dagger` forwards SIGINT/SIGTERM/SIGHUP to its CLI process group, escalates to
+  SIGKILL after 10 seconds (`TB_DAGGER_KILL_GRACE_MS` overrides), and removes the
+  private parameter file before returning a cancellation exit code (`128 + signal`).
+  The shared engine is left running. SIGKILL of the wrapper cannot perform cleanup.
 - **Suite `image:`** (optional): container image for `tb dagger test` (e.g. `python:3.11`),
   overriding stack detection. Default versions come from `.python-version` / `.nvmrc` /
   `.node-version` (else `python:3.12`, `node:22`).

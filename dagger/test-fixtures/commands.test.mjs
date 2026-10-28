@@ -318,6 +318,125 @@ test('dagger: service params are resolved by the CLI and passed in a private tem
   assert.equal(readFileSync(join(box.dir, 'params.mode'), 'utf8').trim(), '600');
   assert.equal(existsSync(readFileSync(join(box.dir, 'params.path'), 'utf8').trim()), false, 'temp file deleted afterwards');
 });
+// Isolated fake binaries exercise cancellation without contacting Docker or Dagger.
+function cancellableDagger(box, { stubborn = false, descendant = false } = {}) {
+  const file = join(box.bin, 'dagger');
+  writeFileSync(file, `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] === 'version') { console.log('dagger v0.21.11'); process.exit(0); }
+const dir = process.env.FAKE_DIR;
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => {
+  fs.writeFileSync(dir + '/received', signal);
+  ${stubborn ? '' : 'process.exit(0);'}
+});
+${descendant ? `const {spawn} = require('node:child_process');
+spawn(process.execPath, ['-e', "const fs = require('node:fs'); for (const s of ['SIGTERM','SIGINT','SIGHUP']) process.on(s, () => {}); fs.writeFileSync(process.env.FAKE_DIR + '/descendant.pid', String(process.pid)); setInterval(() => {}, 1000);"], {stdio: 'ignore'});` : ''}
+const params = process.argv.find(a => a.startsWith('--service-params='));
+fs.writeFileSync(dir + '/params.path', params.slice('--service-params='.length));
+fs.writeFileSync(dir + '/dagger.pid', String(process.pid));
+setInterval(() => {}, 1000);
+`);
+  chmodSync(file, 0o755);
+}
+function startDagger(box, setupPhase) {
+  const code = `
+import fs from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
+${setupPhase ? `const original = fs.${setupPhase}; fs.${setupPhase} = async (...args) => {
+  const result = await original(...args);
+  if (String(args[0]).includes('tb-dagger-')) {
+    await fs.writeFile(process.env.FAKE_DIR + '/setup.path', ${setupPhase === 'mkdtemp' ? 'result' : 'args[0]'});
+    process.kill(process.pid, 'SIGTERM');
+    await new Promise(r => setTimeout(r, 50));
+  }
+  return result;
+}; syncBuiltinESMExports();` : ''}
+const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+const before = signals.map(s => process.listenerCount(s));
+const {run} = await import('./cli/src/commands/dagger.mjs');
+process.exitCode = await run({projectDir: ${JSON.stringify(fixtures + 'node')}, manifest: {name: 'cancel', services: {postgres: {}}}, argv: ['test'], json: true});
+if (signals.some((s, i) => process.listenerCount(s) !== before[i])) throw new Error('Signal listener leak');
+`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+    cwd: repo, env: { ...process.env, ...box.env, TMPDIR: box.dir, TB_DAGGER_KILL_GRACE_MS: '300' },
+  });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', d => stdout += d); child.stderr.on('data', d => stderr += d);
+  const done = new Promise(resolve => child.on('close', (status, signal) => resolve({ status, signal, stdout, stderr })));
+  return { child, done };
+}
+// A killed orphan can briefly remain a zombie until the system reaper collects it.
+const running = pid => {
+  try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1][0] !== 'Z'; }
+  catch { return false; }
+};
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  test(`dagger: ${signal} reaches the child, removes secrets, and cannot report success`, { timeout: 8000 }, async () => {
+    const box = daggerBox(); cancellableDagger(box);
+    const {child, done} = startDagger(box);
+    try {
+      await waitFor(() => existsSync(join(box.dir, 'dagger.pid')));
+      const pid = Number(readFileSync(join(box.dir, 'dagger.pid'), 'utf8'));
+      const params = readFileSync(join(box.dir, 'params.path'), 'utf8');
+      assert.ok(existsSync(params));
+      child.kill(signal);
+      const result = await done;
+      assert.equal(result.signal, null);
+      assert.equal(result.status, {SIGTERM: 143, SIGINT: 130, SIGHUP: 129}[signal], result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), {status: 'failed', exitCode: result.status});
+      assert.equal(readFileSync(join(box.dir, 'received'), 'utf8'), signal);
+      assert.equal(running(pid), false);
+      assert.equal(existsSync(params), false);
+    } finally {
+      child.kill('SIGKILL');
+      if (existsSync(join(box.dir, 'dagger.pid'))) try { process.kill(-Number(readFileSync(join(box.dir, 'dagger.pid'), 'utf8')), 'SIGKILL'); } catch {}
+      await done;
+      rmSync(box.dir, {recursive: true, force: true});
+    }
+  });
+}
+for (const descendant of [false, true]) {
+  test(`dagger: cancellation kills stubborn ${descendant ? 'descendants after their leader exits' : 'children'} within a bounded grace period`, { timeout: 8000 }, async () => {
+    const box = daggerBox(); cancellableDagger(box, {stubborn: !descendant, descendant});
+    const {child, done} = startDagger(box);
+    try {
+      await waitFor(() => existsSync(join(box.dir, descendant ? 'descendant.pid' : 'dagger.pid')));
+      const pid = Number(readFileSync(join(box.dir, descendant ? 'descendant.pid' : 'dagger.pid'), 'utf8'));
+      const params = readFileSync(join(box.dir, 'params.path'), 'utf8');
+      const started = Date.now();
+      child.kill('SIGTERM');
+      const result = await done;
+      assert.equal(result.status, 143, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), {status: 'failed', exitCode: 143});
+      assert.ok(Date.now() - started >= 250);
+      assert.ok(Date.now() - started < 3000);
+      await waitFor(() => !running(pid));
+      assert.equal(existsSync(params), false);
+    } finally {
+      child.kill('SIGKILL');
+      if (existsSync(join(box.dir, 'dagger.pid'))) try { process.kill(-Number(readFileSync(join(box.dir, 'dagger.pid'), 'utf8')), 'SIGKILL'); } catch {}
+      await done;
+      rmSync(box.dir, {recursive: true, force: true});
+    }
+  });
+}
+for (const phase of ['mkdtemp', 'writeFile']) {
+  test(`dagger: cancellation during ${phase} cleans up without starting the child`, { timeout: 8000 }, async () => {
+    const box = daggerBox(); cancellableDagger(box);
+    const {child, done} = startDagger(box, phase);
+    try {
+      const result = await done;
+      assert.equal(result.status, 143, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), {status: 'failed', exitCode: 143});
+      assert.equal(existsSync(readFileSync(join(box.dir, 'setup.path'), 'utf8')), false);
+      assert.equal(existsSync(join(box.dir, 'dagger.pid')), false);
+    } finally {
+      child.kill('SIGKILL'); await done;
+      rmSync(box.dir, {recursive: true, force: true});
+    }
+  });
+}
+
 test('dagger: unsupported service modules are skipped with a warning instead of failing the project', async () => {
   const box = daggerBox(); fakeDagger(box);
   const dir = manifestDir('version: 1\nname: p\nservices:\n  postgres: {}\n  mailpit: {}\ntests:\n  unit: {run: "true"}\n');

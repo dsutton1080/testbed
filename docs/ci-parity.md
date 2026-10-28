@@ -151,6 +151,13 @@ execution container; automatic report export/dashboard aggregation is not implem
 Dagger caches successful executions by input, and may replay results on repeated calls.
 The engine owns and stops its internal service containers; `tb gc`/`tb down` never stop it.
 
+Cancelling `tb dagger` with SIGINT, SIGTERM or SIGHUP forwards the signal to the
+Dagger CLI process group, escalates to SIGKILL after 10 seconds if necessary, and
+removes its temporary service-parameter file. Cancellation returns `128 + signal`
+even if the child handles the signal and exits successfully. `TB_DAGGER_KILL_GRACE_MS`
+can override the grace period. SIGKILL of the wrapper itself cannot run cleanup;
+this does not stop or remove the shared Dagger engine.
+
 **Engine labels.** Before each call `tb dagger` inspects `dagger-engine-v<version>`. If it
 is missing, tb provisions it itself with `dev.testbed.managed=true` and
 `dev.testbed.slug=dagger-engine` (privileged, `--restart unless-stopped`, named cache
