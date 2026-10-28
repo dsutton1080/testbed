@@ -1,14 +1,48 @@
 name: mongo
-description: MongoDB
-params: {version: "7", db: app}
+description: MongoDB (optional single-node replica set for transactions)
+params: {version: "7", db: app, replicaSet: ""}
 ports: {main: 27017}
 service:
   image: mongo:{params.version}
+  # Keep the stock entrypoint (including privilege dropping). Empty replicaSet
+  # runs the same standalone mongod as before; validate before passing the flag.
+  command:
+    - bash
+    - -ec
+    - |
+      replica_set="$$TESTBED_MONGO_REPLICA_SET"
+      case "$$replica_set" in *[!a-zA-Z0-9_-]*) echo 'Invalid replicaSet name' >&2; exit 1;; esac
+      if [ -n "$$replica_set" ]; then
+        exec /usr/local/bin/docker-entrypoint.sh mongod --bind_ip_all --replSet "$$replica_set"
+      fi
+      exec /usr/local/bin/docker-entrypoint.sh mongod
+  environment:
+    TESTBED_MONGO_REPLICA_SET: "{params.replicaSet}"
   volumes: ["mongo-data:/data/db"]
-  healthcheck: {test: [CMD, mongosh, --quiet, --eval, 'db.adminCommand("ping").ok'], interval: 3s, timeout: 5s, retries: 30}
+  healthcheck:
+    test:
+      - CMD
+      - mongosh
+      - --quiet
+      - --eval
+      - |
+        const name = process.env.TESTBED_MONGO_REPLICA_SET;
+        if (!name) { quit(db.adminCommand({ping: 1}).ok ? 0 : 1); }
+        try { rs.status(); } catch (e) {
+          if (e.code !== 94) throw e;
+          rs.initiate({_id: name, members: [{_id: 0, host: 'mongo:27017'}]});
+        }
+        quit(db.hello().isWritablePrimary ? 0 : 1);
+    interval: 3s
+    timeout: 5s
+    retries: 30
   mem_limit: 512m
 outputs:
   host: 127.0.0.1
   port: "{ports.main}"
-  url: mongodb://127.0.0.1:{ports.main}/{params.db}
-  internalUrl: mongodb://mongo:27017/{params.db}
+  # The replica member uses its stable Compose hostname, not a host port that
+  # can change on the next up. Host clients MUST use directConnection to stay
+  # on the reachable published 127.0.0.1 port instead of discovering mongo:27017.
+  # This option also preserves standalone operation when replicaSet is empty.
+  url: mongodb://127.0.0.1:{ports.main}/{params.db}?directConnection=true
+  internalUrl: mongodb://mongo:27017/{params.db}?directConnection=true
