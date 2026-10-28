@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, rm, symlink, mkdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, rm, symlink, mkdir, access, cp, realpath, lstat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,23 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 async function command(file, args, cwd, extraEnv = {}) {
   try { return await exec(file, args, { cwd, env: { ...env, ...extraEnv }, timeout: 120_000, maxBuffer: 4 * 1024 * 1024 }); }
   catch (error) { throw new Error(`${file} ${args.join(' ')} failed:\n${error.stdout}\n${error.stderr}`, { cause: error }); }
+}
+export async function assertVendored(root, member) {
+  const vendor = path.join(member, 'vendor/testbed-playwright');
+  for (const f of ['package.json', 'index.mjs', 'index.cjs', 'README.md', '.testbed-source']) await readFile(path.join(vendor, f));
+  for (const f of ['node_modules', 'test', 'package-lock.json', 'install.sh']) await assert.rejects(access(path.join(vendor, f)), { code: 'ENOENT' }, f);
+  assert.match(await readFile(path.join(vendor, '.testbed-source'), 'utf8'), /testbed-commit: /);
+  assert.match(await readFile(path.join(vendor, 'README.md'), 'utf8'), /^> Generated copy.*install\.sh/);
+  const pkg = JSON.parse(await readFile(path.join(member, 'package.json'), 'utf8'));
+  assert.equal(pkg.devDependencies['@testbed/playwright'], 'file:vendor/testbed-playwright');
+  const lock = await readFile(path.join(root, 'package-lock.json'), 'utf8');
+  assert.doesNotMatch(lock, /\/home\//);
+  assert.ok(!lock.includes(preset.replace(/\/$/, '')), 'lockfile must not reference the preset path');
+  assert.ok(!lock.includes(root), 'lockfile must not reference the absolute project path');
+  assert.doesNotMatch(lock, /"(?:resolved|version)": "file:\/|"\/|\.\.\//, 'no absolute or parent file: paths');
+  // runtime deps resolve from the registry
+  assert.match(lock, /node_modules\/@axe-core\/playwright"[^}]*"resolved": "https:\/\/registry\.npmjs\.org/);
+  assert.match(lock, /node_modules\/allure-playwright"[^}]*"resolved": "https:\/\/registry\.npmjs\.org/);
 }
 async function listen(server) {
   for (let port = 21000; port <= 21999; port++) {
@@ -42,6 +59,7 @@ for (const mode of ['esm', 'cjs']) {
     assert.match(npmrc, /install-links=true/);
     const { lstat } = await import('node:fs/promises');
     assert.equal((await lstat(path.join(root, 'node_modules/@testbed/playwright'))).isSymbolicLink(), false);
+    await assertVendored(root, root);
     const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end('<!doctype html><html lang="en"><title>Consumer</title><main><h1>Consumer works</h1></main></html>'); });
     t.after(() => new Promise(resolve => server.listening ? server.close(resolve) : resolve()));
     const port = await listen(server);
@@ -78,3 +96,34 @@ for (const mode of ['esm', 'cjs']) {
     assert.match(repaired.stdout, /Total: 2 tests/);
   });
 }
+
+test('vendored consumer is relocatable: copy to a fresh absolute path and `npm ci` (CI/Docker simulation)', { timeout: 240_000 }, async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'testbed-origin-')));
+  const other = await realpath(await mkdtemp(path.join(os.tmpdir(), 'testbed-relocated-')));
+  t.after(() => Promise.all([rm(root, { recursive: true, force: true }), rm(other, { recursive: true, force: true })]));
+  await writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'reloc', private: true, type: 'module', devDependencies: { '@playwright/test': version } }));
+  await command(path.join(preset, 'install.sh'), [root], root);
+  await assertVendored(root, root);
+  // Idempotent: second run replaces the vendored copy cleanly and leaves one dependency entry.
+  await writeFile(path.join(root, 'vendor/testbed-playwright/stale.js'), 'x');
+  const before = await readFile(path.join(root, 'package-lock.json'), 'utf8');
+  await command(path.join(preset, 'install.sh'), [root], root);
+  await assert.rejects(access(path.join(root, 'vendor/testbed-playwright/stale.js')), { code: 'ENOENT' });
+  assert.equal(await readFile(path.join(root, 'package-lock.json'), 'utf8'), before);
+  assert.equal((await readFile(path.join(root, '.npmrc'), 'utf8')).match(/install-links=true/g).length, 1);
+  // Drift check
+  assert.match((await command(path.join(preset, 'check-drift.sh'), [root], root)).stdout, /^OK/);
+  await writeFile(path.join(root, 'vendor/testbed-playwright/index.mjs'), '// edited\n');
+  const drift = await exec(path.join(preset, 'check-drift.sh'), [root], { env }).then(() => null, error => error);
+  assert.equal(drift.code, 1);
+  assert.match(drift.stdout, /DRIFT.*index\.mjs/);
+  await command(path.join(preset, 'install.sh'), [root], root);
+  assert.match((await command(path.join(preset, 'check-drift.sh'), [root], root)).stdout, /^OK/);
+  // Relocate without node_modules and install from the lockfile only.
+  await cp(root, other, { recursive: true, filter: src => !src.split(path.sep).includes('node_modules') });
+  assert.notEqual(root, other);
+  await command('npm', ['ci'], other);
+  assert.equal((await lstat(path.join(other, 'node_modules/@testbed/playwright'))).isSymbolicLink(), false);
+  await command(process.execPath, ['--input-type=module', '-e', "import '@testbed/playwright'"], other);
+  await command(process.execPath, ['-e', "require('@testbed/playwright')"], other);
+});

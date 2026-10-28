@@ -58,7 +58,12 @@ test('npm workspace: install.sh writes the root .npmrc, installs with -w, hoiste
   assert.equal(npmrc.match(/install-links=true/g).length, 1);
   await assert.rejects(lstat(path.join(member, '.npmrc')), { code: 'ENOENT' });
   assert.equal((await lstat(path.join(root, 'node_modules/@testbed/playwright'))).isSymbolicLink(), false);
-  assert.ok(JSON.parse(await readFile(path.join(member, 'package.json'))).devDependencies['@testbed/playwright']);
+  assert.equal(JSON.parse(await readFile(path.join(member, 'package.json'))).devDependencies['@testbed/playwright'], 'file:vendor/testbed-playwright');
+  await readFile(path.join(member, 'vendor/testbed-playwright/.testbed-source'));
+  const lock = await readFile(path.join(root, 'package-lock.json'), 'utf8');
+  assert.doesNotMatch(lock, /\/home\//);
+  assert.ok(!lock.includes(root), 'workspace lockfile must not contain absolute paths');
+  assert.match((await run(path.join(preset, 'check-drift.sh'), [member], member)).stdout, /^OK/);
   const result = await run('npx', ['--no-install', 'playwright', 'test', '--list'], member);
   assert.match(result.stdout, /Total: 1 test/);
 });

@@ -16,12 +16,15 @@
   },
   "files": [
     "index.mjs",
-    "index.d.ts",
-    "README.md",
     "index.cjs",
-    "install.sh",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md",
+    "vendor.mjs",
     "install.mjs",
-    "index.d.cts"
+    "install.sh",
+    "check-drift.mjs",
+    "check-drift.sh"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs"

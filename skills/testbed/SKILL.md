@@ -73,9 +73,10 @@ test('home is accessible', async ({ page, axe }) => {
 ```
 
 Install with `~/testbed/presets/playwright/install.sh <projectDir>` (needs `@playwright/test`
-already in the project). It sets `install-links=true` in the project's `.npmrc` so npm copies
-the preset instead of symlinking it; a symlinked install loads two Playwright copies and
-fails with "did not expect test() to be called here".
+already in the project). It vendors the preset into `vendor/testbed-playwright/` and sets
+`install-links=true` in the project's `.npmrc`; commit both. Any Dockerfile/CI that runs
+`npm ci` must copy `vendor/` and `.npmrc` before it. Re-run install.sh to update; `tb doctor`
+reports drift.
 Visual tests: name files `*.visual.spec.ts`; update baselines only when the change is
 intentional (`tb exec -- npx playwright test --project=visual --update-snapshots`) and say so.
 Email flows: add the `mailpit` service and use the `mailpit` fixture.

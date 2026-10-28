@@ -253,15 +253,20 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
 - `tb dagger` resolves `services` params with the CLI's templating before calling the
   Dagger module and passes them as JSON; direct `dagger call` gets literal values only.
 
-- **`@testbed/playwright` requires `install-links=true`.** npm's default for `file:`
-  directories is a symlink, which makes the preset resolve a second, private copy of
-  `@playwright/test` and breaks fixtures. `presets/playwright/install.sh <projectDir>` writes
-  `install-links=true` to the project's `.npmrc` (for npm workspaces, the workspace root's
-  `.npmrc`, installing with `-w <member>`) so npm copies the preset; it never writes
-  `~/.npmrc`. Consequences: (1) the installed copy is a snapshot — re-run `install.sh` after
-  changing `presets/playwright`; (2) the setting applies to the project's other `file:` deps
-  too; (3) the `.npmrc` line must stay for CI and later `npm ci`. Duplicate detection is
-  cwd-independent: it fires only if the preset resolved a private Playwright inside its own
-  directory or one different from the running Playwright CLI's package.
+- **`@testbed/playwright` is vendored into consumer repos and needs `install-links=true`.**
+  An absolute `file:` path baked machine-specific paths into consumers' package.json/lockfile,
+  breaking `npm ci` in Docker, GitHub Actions, act and Dagger. `presets/playwright/install.sh
+  <projectDir>` copies the publishable preset files into `<projectDir>/vendor/testbed-playwright/`
+  (with `.testbed-source` = testbed commit + date, and a "generated, do not edit" note) and
+  installs `@testbed/playwright@file:./vendor/testbed-playwright` (relative; `-w <member>` for npm
+  workspaces). Lockfiles contain no absolute paths; the preset's runtime deps resolve from the
+  registry. `install-links=true` is still written to the project's `.npmrc` (workspace root for
+  workspaces; never `~/.npmrc`) so npm copies rather than symlinks the vendored dir — a symlink
+  makes the preset resolve a second `@playwright/test`. Consequences: (1) commit `vendor/`, and
+  any Dockerfile/CI step running `npm ci` must have `vendor/` and `.npmrc` present (e.g. copy both
+  in a deps stage); (2) the vendored copy is a snapshot — re-run `install.sh` to update;
+  `presets/playwright/check-drift.sh <projectDir>` exits 1 on drift, 2 if not installed, and
+  `tb doctor` calls it; (3) `install-links=true` also applies to the project's other `file:` deps.
+  Duplicate-Playwright detection is cwd-independent.
 - **minio module** uses the community `pgsty/minio` image: upstream `minio/minio` and
   `quay.io/minio/minio` images are no longer pullable (checked 2026-10-27).

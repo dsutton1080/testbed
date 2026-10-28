@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { readFile, writeFile, realpath } from 'node:fs/promises';
+import { readFile, writeFile, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { buildVendor, VENDOR_REL } from './vendor.mjs';
 if (process.argv.length !== 3) throw new Error('Usage: install.sh <projectDir>');
 const projectDir = await realpath(path.resolve(process.argv[2]));
 await readFile(path.join(projectDir, 'package.json'));
@@ -35,7 +36,13 @@ let content = await readFile(npmrc, 'utf8').catch(error => { if (error.code === 
 content = content.replace(/^\s*install-links\s*=.*(?:\r?\n|$)/gm, '');
 await writeFile(npmrc, `${content}${content && !content.endsWith('\n') ? '\n' : ''}install-links=true\n`);
 const presetDir = fileURLToPath(new URL('.', import.meta.url));
-const args = ['i', '-D', `@testbed/playwright@file:${presetDir}`];
+// Vendor the preset into the project and depend on it by a RELATIVE path, so the
+// lockfile has no machine-specific absolute paths and `npm ci` works in CI/Docker.
+const vendorDir = path.join(projectDir, VENDOR_REL);
+await rm(vendorDir, { recursive: true, force: true });
+await buildVendor(presetDir, vendorDir);
+console.log(`vendored preset into ${vendorDir}`);
+const args = ['i', '-D', `@testbed/playwright@file:./${VENDOR_REL}`];
 if (root) { args.push('-w', path.relative(root, projectDir).split(path.sep).join('/')); console.log(`npm workspace detected; wrote install-links=true to ${npmrc}`); }
 const result = spawnSync('npm', args, { cwd: configDir, stdio: 'inherit' });
 if (result.error) throw result.error;
