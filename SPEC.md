@@ -238,11 +238,15 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   decision after review). act names containers by workflow/job and uses host networking
   for CI parity, so it cannot be namespaced without rewriting workflows. Mitigations,
   which `tb ci` must enforce:
-  1. A machine-wide lock (`$XDG_STATE_HOME/testbed/act.lock`): one `tb ci` run at a
-     time; a second waits (with `--no-wait` to fail fast) and reports who holds it.
-  2. Pre-flight: parse the selected workflows; for every service `ports:` host binding
-     (e.g. `15432:5432`) refuse to start if the host port is already listening, naming
-     the port and workflow. Host ports outside 21000–21999 print a warning.
+  1. A machine-wide lock (`$XDG_STATE_HOME/testbed/act.lock`, `flock -F`; the locked
+     descriptor is passed to act itself so the lock outlives a killed helper): one `tb ci`
+     run at a time; a second waits (`--no-wait` fails fast) and reports who holds it.
+     Signals to `tb ci` go to the whole process group, escalating to SIGKILL after a grace period.
+  2. Pre-flight, fail-closed and independent of act's event/job selection: scan service
+     `ports:` of every job in every workflow file (recursively, incl. `-W`/`-C` paths and local
+     reusable workflows). Refuse if a host port is listening or reserved in
+     `$XDG_STATE_HOME/testbed/envs/*.json`, naming port/workflow/job/service. Host ports outside
+     21000–21999 warn. `--skip-port-check` disables it with a loud warning.
   3. act's containers are recognised by name prefix `act-` only for reporting; tb never
      removes them itself (act does its own cleanup).
   Use `tb dagger` when you need a fully isolated containerized run.
@@ -250,9 +254,18 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   `dev.testbed.managed=true`; `tb gc` and `tb down` must never stop it.
 - **Suite `install:`** (optional string): dependency-install command used by `tb dagger`
   (and by `tb test` only when `--install` is passed). Overrides stack detection.
-- `tb dagger` resolves `services` params with the CLI's templating before calling the
-  Dagger module and passes them as JSON; direct `dagger call` gets literal values only.
-
+- `tb dagger` resolves `services` params with the CLI's templating and passes them in a
+  private temp file (0600, deleted after the call; never on the command line); direct
+  `dagger call` gets literal values only. Modules the Dagger module lacks (all but postgres,
+  redis, mongo) are skipped with a warning; only suites whose `env`/`run` reference
+  `{services.<module>.*}` fail.
+- **Suite `image:`** (optional): container image for `tb dagger test` (e.g. `python:3.11`),
+  overriding stack detection. Default versions come from `.python-version` / `.nvmrc` /
+  `.node-version` (else `python:3.12`, `node:22`).
+- **`dagger: { ignore: [...], include: [...] }`**: `ignore` adds exclusions; `include` removes
+  entries from the default exclusion list (`.git`, `**/dist`, `**/.next`, `**/test-results`,
+  `**/playwright-report`, `**/.env`, `**/.env.*`) or re-includes paths (e.g. `**/.env.test`).
+  `**/node_modules`, `**/.venv`, `**/venv`, `**/__pycache__` are never includable.
 - **`@testbed/playwright` is vendored into consumer repos and needs `install-links=true`.**
   An absolute `file:` path baked machine-specific paths into consumers' package.json/lockfile,
   breaking `npm ci` in Docker, GitHub Actions, act and Dagger. `presets/playwright/install.sh

@@ -1,15 +1,24 @@
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { command, template, shellQuote } from '../util.mjs';
 import { loadModules } from '../modules.mjs';
 
 const moduleDir = fileURLToPath(new URL('../../../dagger/', import.meta.url));
 const presetDir = fileURLToPath(new URL('../../../presets/playwright/', import.meta.url));
 
-export async function resolveServices(manifest, env) {
-  const modules = await loadModules(manifest);
+// Service modules the Dagger module implements; others are skipped with a warning.
+export const SUPPORTED_SERVICES = ['postgres', 'redis', 'mongo'];
+
+export async function resolveServices(manifest, env, { warn = m => console.error(m) } = {}) {
+  const all = await loadModules(manifest);   // still rejects unknown (misspelled) module names
+  const modules = {};
+  for (const [name, module] of Object.entries(all)) {
+    if (SUPPORTED_SERVICES.includes(name)) modules[name] = module;
+    else warn(`Warning: service module '${name}' is not supported by tb dagger (supported: ${SUPPORTED_SERVICES.join(', ')}); skipping it. Suites whose env/run reference {services.${name}.*} will fail.`);
+  }
   const services = {}, outputs = {};
   let pending = Object.entries(modules), last;
   while (pending.length) {
@@ -33,9 +42,15 @@ export async function resolveServices(manifest, env) {
   return services;
 }
 
-export async function checkEngine(env) {
+const versionOf = text => /\bv?(\d+\.\d+\.\d+)\b/.exec(String(text ?? ''))?.[1];
+
+// cliVersion: output of `dagger version` (optional). Returns the engine host URL to use.
+export async function checkEngine(env, cliVersionText) {
   const config = JSON.parse(await readFile(`${moduleDir}/dagger.json`, 'utf8'));
   const version = config.engineVersion.replace(/^v/, '');
+  const cli = versionOf(cliVersionText);
+  if (cliVersionText !== undefined && !cli) console.error(`Warning: could not parse the dagger CLI version from '${String(cliVersionText).trim()}'`);
+  if (cli && cli !== version) throw new Error(`dagger CLI v${cli} does not match the module's engine version v${version} (dagger/dagger.json). A mismatched CLI would replace the labeled engine with an unlabeled one. Install dagger v${version} into ~/.local/bin, or bump dagger.json deliberately.`);
   const runner = env._EXPERIMENTAL_DAGGER_RUNNER_HOST;
   if (runner && !runner.startsWith('docker-container://')) throw new Error('tb dagger requires a local labeled docker-container:// engine; unset _EXPERIMENTAL_DAGGER_RUNNER_HOST or select a labeled local engine');
   const name = runner ? runner.slice('docker-container://'.length) : `dagger-engine-v${version}`;
@@ -44,15 +59,24 @@ export async function checkEngine(env) {
     // Only the default (auto-bootstrap) name is provisioned: otherwise the Dagger CLI would
     // create a fresh engine without testbed labels. We create it, so we may label it.
     if (runner) throw new Error(`Dagger engine '${name}' (from _EXPERIMENTAL_DAGGER_RUNNER_HOST) does not exist. Provision it labeled, or unset the variable. Docker: ${inspect.stderr.trim()}`);
-    const args = ['run', '-d', '--name', name, '--privileged', '--restart', 'unless-stopped', '--label', 'dev.testbed.managed=true', '--label', 'dev.testbed.slug=dagger-engine', '-v', `testbed-dagger-engine-${version}:/var/lib/dagger`, `registry.dagger.io/engine:v${version}`, '--debug'];
-    console.error(`Provisioning labeled Dagger engine: docker ${args.map(shellQuote).join(' ')}`);
+    const volume = `testbed-dagger-engine-${version}`;
+    const labels = ['--label', 'dev.testbed.managed=true', '--label', 'dev.testbed.slug=dagger-engine'];
+    const args = ['run', '-d', '--name', name, '--privileged', '--restart', 'unless-stopped', ...labels, '-v', `${volume}:/var/lib/dagger`, `registry.dagger.io/engine:v${version}`, '--debug'];
+    console.error(`Provisioning labeled Dagger engine: docker volume create ${labels.map(shellQuote).join(' ')} ${volume}; docker ${args.map(shellQuote).join(' ')}`);
+    // `volume create` is idempotent: an existing volume keeps its labels.
+    const vol = await command('docker', ['volume', 'create', ...labels, volume], { env, allowFailure: true });
+    if (vol.code) throw new Error(`Could not create the labeled Dagger engine volume: ${vol.stderr.trim()}`);
     const created = await command('docker', args, { env, allowFailure: true });
-    if (created.code) throw new Error(`Could not provision the labeled Dagger engine. Run it yourself:\ndocker ${args.map(shellQuote).join(' ')}\nDocker: ${created.stderr.trim()}`);
-    inspect = await command('docker', ['container', 'inspect', name], { env });
+    // A concurrent first run may have created it between our inspect and run: use theirs.
+    inspect = await command('docker', ['container', 'inspect', name], { env, allowFailure: true });
+    if (inspect.code) throw new Error(`Could not provision the labeled Dagger engine. Run it yourself:\ndocker volume create ${labels.map(shellQuote).join(' ')} ${volume}\ndocker ${args.map(shellQuote).join(' ')}\nDocker: ${created.stderr.trim()}`);
+    if (created.code) console.error(`Dagger engine '${name}' was created concurrently; using it.`);
   }
   const engine = JSON.parse(inspect.stdout)[0];
   const labels = engine.Config?.Labels ?? {};
   if (labels['dev.testbed.managed'] !== 'true' || labels['dev.testbed.slug'] !== 'dagger-engine') throw new Error(`Dagger engine '${name}' is not labeled dev.testbed.managed=true and dev.testbed.slug=dagger-engine. Refusing to use or modify it; provision a separate labeled engine and select it with _EXPERIMENTAL_DAGGER_RUNNER_HOST=docker-container://<name>.`);
+  const engineVersion = versionOf(String(engine.Config?.Image ?? '').split(':').pop());
+  if (engineVersion && cli && engineVersion !== cli) throw new Error(`Dagger engine '${name}' runs v${engineVersion} but the dagger CLI is v${cli}. Use matching versions (select the engine for v${cli} via _EXPERIMENTAL_DAGGER_RUNNER_HOST, or install dagger v${engineVersion}).`);
   if (!engine.State?.Running) throw new Error(`Labeled Dagger engine '${name}' is stopped. Start it explicitly: docker start ${shellQuote(name)}`);
   return `docker-container://${name}`;
 }
@@ -82,18 +106,36 @@ export async function run({ projectDir, manifest, env = {}, argv = [], json = fa
     const childEnv = { DAGGER_NO_NAG: '1', DO_NOT_TRACK: '1', ...process.env, ...env };
     childEnv.PATH = `${childEnv.PATH ?? ''}:${homedir()}/.local/bin`;
     // Probe before Docker so a missing CLI gets its own actionable error.
-    await command('dagger', ['version'], { env: childEnv });
-    childEnv._EXPERIMENTAL_DAGGER_RUNNER_HOST = await checkEngine(childEnv);
+    const version = await command('dagger', ['version'], { env: childEnv });
+    childEnv._EXPERIMENTAL_DAGGER_RUNNER_HOST = await checkEngine(childEnv, version.stdout);
     const services = await resolveServices(manifest ?? {}, childEnv);
-    const exitCode = await new Promise((resolveCode, reject) => {
-      const child = spawn('dagger', ['-m', moduleDir, 'call', fn, `--source=${projectDir}`, `--preset=${presetDir}`, `--service-params=${JSON.stringify(services)}`, ...args], {
-        cwd: projectDir, env: childEnv, stdio: ['inherit', json ? 'pipe' : 'inherit', 'inherit'],
+    // Resolved params can hold passwords: hand them over as a 0600 file in a 0700 temp dir
+    // (never on the command line, where `ps` shows it), deleted afterwards. A File argument also
+    // keeps Dagger's call cache keyed on the content.
+    let tmp;
+    try {
+      const extra = [];
+      if (Object.keys(services).length) {
+        tmp = await mkdtemp(join(tmpdir(), 'tb-dagger-'));
+        const file = join(tmp, 'service-params.json');
+        await writeFile(file, JSON.stringify(services), { mode: 0o600 });
+        extra.push(`--service-params=${file}`);
+      }
+      // With dagger.include the default ignore list is applied inside the function, so the
+      // module needs the tree that was not filtered at upload time.
+      if (manifest?.dagger?.include?.length) extra.push(`--full-source=${projectDir}`);
+      const exitCode = await new Promise((resolveCode, reject) => {
+        const child = spawn('dagger', ['-m', moduleDir, 'call', fn, `--source=${projectDir}`, `--preset=${presetDir}`, ...extra, ...args], {
+          cwd: projectDir, env: childEnv, stdio: ['inherit', json ? 'pipe' : 'inherit', 'inherit'],
+        });
+        if (json) child.stdout.pipe(process.stderr);
+        child.on('error', reject);
+        child.on('close', code => resolveCode(code ?? 1));
       });
-      if (json) child.stdout.pipe(process.stderr);
-      child.on('error', reject);
-      child.on('close', code => resolveCode(code ?? 1));
-    });
-    return finish(exitCode);
+      return finish(exitCode);
+    } finally {
+      if (tmp) await rm(tmp, { recursive: true, force: true });
+    }
   } catch (e) {
     const error = e.code === 'ENOENT' ? `${e.path ?? 'dagger'} is not installed. Install the Dagger CLI into ~/.local/bin and ensure Docker is available.` : e.message;
     if (!json) console.error(error);
