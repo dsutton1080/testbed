@@ -26,6 +26,12 @@ tb logs <app>           # when health checks or tests fail
 tb down                 # when you're finished, unless the user wants it left running
 ```
 
+- Unattended/batch runs: `tb test --json --down` stops the env afterwards only if this
+  run started it (JSON: `startedEnv`, `upId`, `stoppedEnv`), under the same lock, so it
+  never stops an env another session is using. If you must stop one later, use
+  `tb down --up-id <upId>`. Don't use `createdAt` to tell who started an env: it
+  survives restarts.
+
 - Never hardcode ports or `localhost:3000`; read URLs from `tb up --json` / `tb url --json`.
 - `tb exec -- <cmd>` runs anything with the env's variables injected (DB URLs etc.).
 - Each worktree is a separate env; it's safe to run in parallel with other threads.

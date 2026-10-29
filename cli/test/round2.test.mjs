@@ -522,3 +522,76 @@ test('doctor -C reports vendored Playwright preset drift (skips without a vendor
     assert.ok(r.warnings.some(w => w.includes('vendor/testbed-playwright')));
   } finally { await s.cleanup(); }
 });
+
+// ---- Nightly cleanup: upId, tb test --down, tb down --up-id ----------------
+// A manifest without apps or services comes up instantly with no Docker or router.
+const bare = (run = 'true') => ({ version: 1, name: 'r2-life', tests: { probe: { run, needs: 'up' }, plain: { run: 'true' } } });
+const envState = async s => JSON.parse(await fs.readFile(path.join(s.root, 'envs/r2-life.json'), 'utf8'));
+test('upId: new on every start (createdAt is not), reported by tb test, cleared by down', { timeout: 60_000 }, async () => {
+  const s = await scratch({ manifest: bare() });
+  try {
+    const first = json(await tbCli(s, ['test', 'probe', '--json']));
+    assert.equal(first.startedEnv, true, JSON.stringify(first)); assert.match(first.upId, /^[0-9a-f]{16}$/);
+    const st = await envState(s);
+    assert.equal(st.status, 'running', 'without --down the env is left running'); assert.equal(st.upId, first.upId);
+    const again = json(await tbCli(s, ['test', 'probe', '--json']));
+    assert.equal(again.startedEnv, false, 'already running: not started by this run'); assert.equal(again.upId, first.upId);
+    assert.equal(json(await tbCli(s, ['down', '--json'])).ok, true);
+    assert.equal((await envState(s)).upId, undefined);
+    const restarted = json(await tbCli(s, ['test', 'probe', '--json']));
+    assert.equal(restarted.startedEnv, true); assert.notEqual(restarted.upId, first.upId);
+    assert.equal((await envState(s)).createdAt, st.createdAt, 'createdAt survives a restart, so it cannot identify the starter');
+  } finally { await tbCli(s, ['down', '--json']); await s.cleanup(); }
+});
+test('tb test --down stops the env it started, also when a suite fails', { timeout: 60_000 }, async () => {
+  for (const [run, status] of [['true', 'passed'], ['exit 3', 'failed']]) {
+    const s = await scratch({ manifest: bare(run) });
+    try {
+      const r = json(await tbCli(s, ['test', 'probe', '--down', '--json']));
+      assert.equal(r.status, status, JSON.stringify(r));
+      assert.equal(r.ok, status === 'passed');
+      assert.equal(r.startedEnv, true); assert.equal(r.stoppedEnv, true);
+      const st = await envState(s);
+      assert.equal(st.status, 'stopped'); assert.deepEqual(st.ports, {}); assert.equal(st.upId, undefined);
+    } finally { await tbCli(s, ['down', '--json']); await s.cleanup(); }
+  }
+});
+test('tb test --down leaves an env it did not start running', { timeout: 60_000 }, async () => {
+  const s = await scratch({ manifest: bare() });
+  try {
+    const started = json(await tbCli(s, ['test', 'probe', '--json']));
+    const r = json(await tbCli(s, ['test', 'probe', '--down', '--json']));
+    assert.equal(r.startedEnv, false); assert.equal(r.stoppedEnv, undefined);
+    assert.equal((await envState(s)).status, 'running'); assert.equal((await envState(s)).upId, started.upId);
+    // Suites without needs: up never start (or stop) anything.
+    assert.equal(json(await tbCli(s, ['down', '--json'])).ok, true);
+    const plain = json(await tbCli(s, ['test', 'plain', '--down', '--json']));
+    assert.equal(plain.startedEnv, false); assert.equal(plain.upId, null); assert.equal((await envState(s)).status, 'stopped');
+  } finally { await tbCli(s, ['down', '--json']); await s.cleanup(); }
+});
+test('tb down --up-id stops only the matching start', { timeout: 60_000 }, async () => {
+  const s = await scratch({ manifest: bare() });
+  try {
+    const { upId } = json(await tbCli(s, ['test', 'probe', '--json']));
+    const wrong = await tbCli(s, ['down', '--up-id', 'feedfacefeedface', '--json']);
+    assert.equal(wrong.code, 2); const w = json(wrong);
+    assert.equal(w.ok, false); assert.equal(w.stopped, false); assert.equal(w.upId, upId);
+    assert.equal((await envState(s)).status, 'running', 'mismatch stops nothing');
+    assert.equal((await tbCli(s, ['down', '--up-id', '--json'])).code, 1, '--up-id needs a value');
+    const right = json(await tbCli(s, ['down', '--up-id', upId, '--json']));
+    assert.equal(right.ok, true, JSON.stringify(right)); assert.equal((await envState(s)).status, 'stopped');
+    assert.equal(json(await tbCli(s, ['down', '--up-id', upId, '--json'])).ok, true, 'already stopped: nothing to refuse');
+  } finally { await tbCli(s, ['down', '--json']); await s.cleanup(); }
+});
+test('tb test --down stops the env when tb test is interrupted', { timeout: 60_000 }, async () => {
+  const s = await scratch({ manifest: bare('sleep 30') });
+  try {
+    const child = spawn(TB, ['test', 'probe', '--down', '--json'], { cwd: s.project, env: s.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    for (let i = 0; i < 100 && (await envState(s).catch(() => ({}))).status !== 'running'; i++) await sleep(100);
+    assert.equal((await envState(s)).status, 'running');
+    const exited = new Promise(resolve => child.on('close', code => resolve(code)));
+    child.kill('SIGTERM');
+    assert.equal(await exited, 128 + 15);
+    assert.equal((await envState(s)).status, 'stopped');
+  } finally { await tbCli(s, ['down', '--json']); await s.cleanup(); }
+});

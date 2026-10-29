@@ -3,7 +3,8 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { config, withEnvLock, readState } from './state.mjs';
-import { identity, injectedEnv, templateContext, up, isRunning } from './environment.mjs';
+import { identity, injectedEnv, templateContext, up, down, isRunning } from './environment.mjs';
+import { constants as osConstants } from 'node:os';
 import { template, atomicJSON, command, exists, ROOT } from './util.mjs';
 import { runShell } from './runner.mjs';
 import { gitInfo } from './slug.mjs';
@@ -21,19 +22,44 @@ function dashboardWarnings(result) {
   for (const w of warnings) console.error(`Warning: ${w}`);
   return warnings;
 }
-export async function testSuites(projectDir, manifest, names = [], { install = false } = {}) {
+export async function testSuites(projectDir, manifest, names = [], { install = false, down: stopAfter = false } = {}) {
   const suites = names.length ? names : Object.keys(manifest.tests || {});
   if (!suites.length) throw new Error('No test suites configured in testbed.yaml');
   for (const n of suites) if (!Object.hasOwn(manifest.tests || {}, n)) throw new Error(`Unknown test suite: ${n}`);
   const info = await identity(projectDir, manifest);
   // Hold the env lifecycle lock for the whole run: a concurrent `tb down` or
   // `tb up` of the same slug waits instead of tearing the env down mid-test.
-  return withEnvLock(info.slug, () => runSuites(projectDir, manifest, suites, install, info));
+  return withEnvLock(info.slug, () => runSuites(projectDir, manifest, suites, install, info, stopAfter));
 }
-async function runSuites(projectDir, manifest, suites, install, info) {
+async function runSuites(projectDir, manifest, suites, install, info, stopAfter) {
   // Re-read under the lock: another process may have changed it while we waited.
   let state = (info.existing && await readState(info.slug)) || { ...info, name: manifest.name, projectDir, apps: {}, services: {} };
+  const previousUpId = state.upId;
   if (suites.some(n => manifest.tests[n].needs === 'up') && !await isRunning(state)) state = await up(projectDir, manifest);
+  // A new upId means this run started the env (createdAt survives restarts).
+  const startedEnv = !!state.upId && state.upId !== previousUpId;
+  const lifecycle = { startedEnv, upId: state.upId ?? null };
+  if (!stopAfter || !startedEnv) return { ...await executeSuites(projectDir, manifest, suites, install, state), ...lifecycle };
+  // --down: stop the env this run started before releasing the env lock, so no
+  // other session can adopt it in between. Signals stop it too, then exit.
+  let stopping;
+  const stop = () => stopping ||= down(state, false, { upId: state.upId })
+    .then(r => { if (r.exitCode) throw new Error(r.reason); return { stoppedEnv: true }; })
+    .catch(e => ({ stoppedEnv: false, downError: e.message }));
+  const handlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map(signal => [signal, () => {
+    console.error(`tb: ${signal}: stopping ${state.slug} (started by this tb test --down)`);
+    stop().then(r => { if (r.downError) console.error(`tb: cleanup failed: ${r.downError}`); process.exit(128 + osConstants.signals[signal]); });
+  }]);
+  for (const [signal, handler] of handlers) process.on(signal, handler);
+  try {
+    let result, failure;
+    try { result = await executeSuites(projectDir, manifest, suites, install, state); } catch (e) { failure = e; }
+    const stopped = await stop();
+    if (failure) { if (stopped.downError) failure.message += `; tb test --down cleanup failed: ${stopped.downError}`; throw failure; }
+    return { ...result, ...lifecycle, ...stopped, exitCode: stopped.downError ? 1 : result.exitCode };
+  } finally { for (const [signal, handler] of handlers) process.off(signal, handler); }
+}
+async function executeSuites(projectDir, manifest, suites, install, state) {
   // URLs are injected only when the env is running (P8); TB_ENV_RUNNING says which.
   const running = await isRunning(state);
   const cfg = await config();

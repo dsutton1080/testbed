@@ -8,6 +8,7 @@ import { template, exists } from './util.mjs';
 import { prepareCompose, composeUp, composeDown, composeHealthCheck, composeServiceStates, serviceReady, runningServiceCount, waitComposeServices, recordMountpoints, cleanupMountpoints } from './compose.mjs';
 import { startApp, stopApp, waitHealth, processAlive, tokenProcesses } from './runner.mjs';
 import { routerAction } from './router.mjs';
+import { randomBytes } from 'node:crypto';
 export async function identity(projectDir, manifest) {
   const envs = await listStates();
   const { branch, commit } = await gitInfo(projectDir);
@@ -74,7 +75,7 @@ async function cleanup(state, volumes) {
   state.status = errors.length ? 'error' : 'stopped';
   if (!errors.length) {
     // A stopped env reserves nothing and has no reachable URLs.
-    state.ports = {}; state.services = {};
+    state.ports = {}; state.services = {}; delete state.upId;
     delete state.composeRunningServices; delete state.composeServices;
     for (const app of Object.values(state.apps || {})) for (const key of ['pid', 'processStart', 'processToken', 'unit', 'cgroup', 'sid', 'port', 'url', 'directUrl']) delete app[key];
   }
@@ -125,7 +126,9 @@ async function upLocked(projectDir, manifest, info) {
     if (states.some(e => e.slug === info.slug && (e.projectDir !== projectDir || e.branch !== info.branch) && e.status !== 'stopped')) throw new Error(`Slug collision for ${info.slug}; stop the existing environment before changing this worktree's branch`);
     if (states.filter(e => e.slug !== info.slug && ['running', 'starting', 'error', 'stopping'].includes(e.status)).length >= cfg.maxEnvs) throw new Error(`maxEnvs limit (${cfg.maxEnvs}) reached; use tb down or tb gc`);
     const ports = await allocatePorts(keys, states.filter(e => e.slug !== info.slug), cfg.portRange, [cfg.routerPort, cfg.routerAdminPort, ...foreignPorts]);
-    const state = { slug: info.slug, name: manifest.name, projectDir, branch: info.branch, composeProject: existing?.composeProject || composeProjectName(info.slug), ports, apps: {}, services: {}, status: 'starting', createdAt: (!recovered && existing?.createdAt) || new Date().toISOString() };
+    // upId is new on every start (createdAt survives restarts): it identifies who
+    // started the env, so a caller can stop only an env it brought up itself.
+    const state = { slug: info.slug, name: manifest.name, projectDir, branch: info.branch, composeProject: existing?.composeProject || composeProjectName(info.slug), ports, apps: {}, services: {}, status: 'starting', createdAt: (!recovered && existing?.createdAt) || new Date().toISOString(), upId: randomBytes(8).toString('hex') };
     state.primary = Object.entries(manifest.apps || {}).find(([, a]) => a.primary)?.[0] || manifest.compose?.primary || appNames[0] || null;
     for (const name of appNames) {
       const port = ports[`apps.${name}`] || ports[`services.${name}.ui`];
@@ -182,11 +185,14 @@ async function upLocked(projectDir, manifest, info) {
     throw e;
   }
 }
-export async function down(state, volumes = false) {
+// upId: stop only if the env is still the one started with that upId (another
+// session restarted it otherwise); a mismatch stops nothing and exits 2.
+export async function down(state, volumes = false, { upId } = {}) {
   if (!state) return { status: 'stopped' };
   return withEnvLock(state.slug, async () => {
     const current = await readState(state.slug);
     if (!current) return { slug: state.slug, status: 'stopped' };
+    if (upId !== undefined && current.status !== 'stopped' && current.upId !== upId) return { slug: current.slug, status: current.status, upId: current.upId ?? null, expectedUpId: upId, stopped: false, reason: 'upId mismatch: the environment was started by another session; not stopping it', exitCode: 2 };
     const extra = await cleanup(current, volumes);
     return { ...current, ...extra };
   });

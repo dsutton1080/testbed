@@ -86,7 +86,7 @@ async function playwrightDrift(dir) {
   const output = `${r.stdout}${r.stderr}`.trim();
   return { checked: true, vendored, exitCode: r.code, drift: r.code === 1, ok: r.code === 0, output };
 }
-const help = `tb <init|up|down|status|ls|url|env|exec|logs|test|report|gc|doctor|router|ci|dagger>\nAll commands: -C <dir> --json\nls [--project] [--running]; down [--volumes]; url [app] [--direct]; env [--shell]; exec -- <cmd>\nlogs [app] [-f]; test [suite...] [--install]; report [--open]; router up|down|reload`;
+const help = `tb <init|up|down|status|ls|url|env|exec|logs|test|report|gc|doctor|router|ci|dagger>\nAll commands: -C <dir> --json\nls [--project] [--running]; down [--volumes] [--up-id <id>]; url [app] [--direct]; env [--shell]; exec -- <cmd>\nlogs [app] [-f]; test [suite...] [--install] [--down]; report [--open]; router up|down|reload`;
 export async function dispatch(opts) {
   const { command: cmd, argv, json } = opts;
   if (['help', '--help', '-h'].includes(cmd)) return { help };
@@ -106,9 +106,13 @@ export async function dispatch(opts) {
   const info = await identity(projectDir, manifest);
   const state = info.existing;
   if (cmd === 'up') return up(projectDir, manifest);
-  if (cmd === 'down') return down(state, argv.includes('--volumes'));
+  if (cmd === 'down') {
+    const i = argv.indexOf('--up-id');
+    if (i >= 0 && !argv[i + 1]) throw new Error('--up-id requires a value');
+    return down(state, argv.includes('--volumes'), i >= 0 ? { upId: argv[i + 1] } : {});
+  }
   if (cmd === 'status') return state ? liveStatus(state, projectDir) : { slug: info.slug, projectDir, status: 'stopped', running: false };
-  if (cmd === 'test') return testSuites(projectDir, manifest, argv.filter(a => !['--', '--install'].includes(a)), { install: argv.includes('--install') });
+  if (cmd === 'test') return testSuites(projectDir, manifest, argv.filter(a => !['--', '--install', '--down'].includes(a)), { install: argv.includes('--install'), down: argv.includes('--down') });
   const fallback = state || { slug: info.slug, name: manifest.name, branch: info.branch, projectDir, apps: {}, services: {} };
   // URLs are only injected for a running env (TB_ENV_RUNNING=0 otherwise).
   const running = !!state && await isRunning(state);

@@ -132,7 +132,8 @@ tb down
 Read the routed `url` and `directUrl` from `up` output; do not hardcode a port.
 In T3, open that URL with its preview tools. `tb test` starts the environment only
 when a suite has `needs: up`; it leaves it running for inspection. Always finish
-with `tb down`, including after a failed run. Ordinary down preserves named
+with `tb down`, including after a failed run. For unattended runs use
+`tb test --json --down`: it stops the environment only if that run started it. Ordinary down preserves named
 database volumes; `down --volumes` deliberately discards this environment's data.
 
 For failures, inspect `tb logs <app>` and the suite's `stdout.log` in the returned

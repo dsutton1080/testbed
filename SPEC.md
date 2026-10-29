@@ -61,8 +61,13 @@ reports/                     generated output (gitignored except index)
 
 - `envs/<slug>.json`: `{ slug, name, projectDir, branch, composeProject, ports:{key:port},
   apps:{name:{pid?, port, url, directUrl, logFile}}, services:{name:{port?, ...}},
-  status, createdAt, updatedAt, lastError? }`. After a successful `down`, `ports` and
-  `services` are `{}` and apps keep only `{kind, logFile}` (no port/url).
+  status, createdAt, updatedAt, upId?, lastError? }`. After a successful `down`, `ports` and
+  `services` are `{}`, `upId` is removed and apps keep only `{kind, logFile}` (no port/url).
+- `createdAt` survives an ordinary restart (`down` then `up`); only a recovering `up`
+  resets it. It does not identify who started an env. `upId` does: every `up` that
+  actually starts the env (not one that finds it already running) writes a fresh random
+  `upId`. `tb test --json` returns it, and `tb down --up-id <id>` stops the env only if it
+  still has that `upId`.
 - `logs/<slug>/<app>.log`
 - `ports.lock` — global lock held only while checking `maxEnvs`, allocating ports and
   persisting the reservation (never during builds, container starts or health checks).
@@ -205,13 +210,13 @@ Exit code 0 on success, non-zero on failure; `--json` prints exactly one JSON ob
 |---|---|
 | `tb init` | detect stack, write a starter `testbed.yaml` (never overwrite) |
 | `tb up` | allocate ports, start modules+compose, start apps (detached, logs to file), wait for health, register routes. Idempotent. Starts the router only if the env has apps. |
-| `tb down [--volumes]` | stop everything for this slug (containers with their anonymous volumes; named volumes only with `--volumes`), free ports, remove routes. Never removes the shared router. Plain `down` checks container/network ownership only. |
+| `tb down [--volumes] [--up-id <id>]` | stop everything for this slug (containers with their anonymous volumes; named volumes only with `--volumes`), free ports, remove routes. Never removes the shared router. Plain `down` checks container/network ownership only. With `--up-id`, a running env whose `upId` differs (another session restarted it) is left alone: `stopped: false`, exit 2. |
 | `tb status` | this env with live `running`/`composeRunningServices`; `tb ls [--project] [--running]` all envs (`--project`: only envs whose name matches the manifest found from cwd/`-C`). Envs whose projectDir is gone, or whose state says running/starting while nothing is alive, get `stale: true` + `staleReason`. |
 | `tb url [app]` | print routed URL (and directUrl with `--direct`) |
 | `tb env` | print env vars a test process gets (`--shell` for `export` lines) |
 | `tb exec -- <cmd>` | run cmd with env injected |
 | `tb logs [app] [-f]` | tail app/compose logs |
-| `tb test [suite...]` | run suites (default all) sequentially, writing results (see Reporting); exit non-zero if any fail |
+| `tb test [suite...] [--down]` | run suites (default all) sequentially, writing results (see Reporting); exit non-zero if any fail. JSON includes `startedEnv` (this run brought the env up for a `needs: up` suite) and `upId`. `--down`: if this run started the env, stop it before releasing the env lock, also when a suite fails or tb gets SIGINT/SIGTERM/SIGHUP (exit 128+signal), and report `stoppedEnv` (plus `downError` and exit 1 if cleanup failed). An env that was already running is left running. SIGKILL cannot be handled. After a signal, a suite command that ignored it may outlive tb. |
 | `tb report [--open]` | rebuild dashboard, print path(s) |
 | `tb gc` | down envs whose projectDir/worktree no longer exists |
 | `tb doctor` | check docker, compose ≥2.24, router, ports, mise/act/dagger presence; if `<dir>/vendor/testbed-playwright` exists, run `presets/playwright/check-drift.sh <dir>` (skipped if absent) and report drift as a warning |
