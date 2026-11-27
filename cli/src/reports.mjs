@@ -2,7 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { config, withEnvLock, readState } from './state.mjs';
+import { config, withEnvLock, withLock, readState } from './state.mjs';
+import { planInstall, npxIsolation, INSTALL_LOCK, INSTALL_TIMEOUT_MS } from './deps.mjs';
 import { identity, injectedEnv, templateContext, up, down, isRunning } from './environment.mjs';
 import { constants as osConstants } from 'node:os';
 import { template, atomicJSON, command, exists, ROOT } from './util.mjs';
@@ -68,6 +69,8 @@ async function executeSuites(projectDir, manifest, suites, install, state) {
   const runDir = path.join(cfg.reportsDir, 'runs', state.slug, runId);
   const run = { runId, slug: state.slug, name: manifest.name, branch: state.branch, commit: (await gitInfo(projectDir)).commit, startedAt, finishedAt: null, status: 'running', suites: [] };
   await atomicJSON(path.join(runDir, 'run.json'), run);
+  // One install per (dir, command) per run, shared by suites in the same dir.
+  const installs = new Map();
   for (const suite of suites) {
     const suiteDir = path.join(runDir, suite);
     await fs.mkdir(path.join(suiteDir, 'allure-results'), { recursive: true });
@@ -78,10 +81,26 @@ async function executeSuites(projectDir, manifest, suites, install, state) {
     const log = createWriteStream(path.join(suiteDir, 'stdout.log'));
     try {
       const spec = template(manifest.tests[suite], context);
-      // `install` is opt-in for host runs (`tb test --install`); tb dagger always uses it.
-      let r = install && spec.install ? await runShell(projectDir, spec.cwd, spec.install, env, log) : { code: 0 };
+      const dir = path.resolve(projectDir, spec.cwd || '.');
+      // Host runs install when forced (`tb test --install`) or when a package.json
+      // dir has no node_modules (fresh worktree); tb dagger always installs.
+      const plan = await planInstall(dir, spec.install, install);
+      let r = { code: 0 };
+      if (plan) {
+        const key = `${dir}\0${plan.script}`;
+        if (!installs.has(key)) {
+          log.write(`tb: installing dependencies in ${dir} (${plan.reason}): ${plan.script}\n`);
+          installs.set(key, withLock(() => runShell(projectDir, spec.cwd, plan.script, env, log), INSTALL_LOCK, { timeoutMs: INSTALL_TIMEOUT_MS }));
+          result.install = 'ran';
+        } else { log.write(`tb: dependencies in ${dir} already installed by an earlier suite in this run\n`); result.install = 'reused'; }
+        r = await installs.get(key);
+      }
       if (r.code) { result.install = 'failed'; log.write(`tb: install command failed (${r.code})\n`); }
-      else r = await runShell(projectDir, spec.cwd, spec.run, env, log);
+      else {
+        const cache = await npxIsolation(dir, state.slug, env);
+        if (cache) { env.npm_config_cache = cache; log.write(`tb: no node_modules in ${dir}; npx downloads use this env's cache ${cache}\n`); }
+        r = await runShell(projectDir, spec.cwd, spec.run, env, log);
+      }
       result.exitCode = r.code; result.status = r.code ? 'failed' : 'passed';
     } catch (e) { log.write(`${e.stack}\n`); result.error = e.message; }
     finally { await new Promise(resolve => log.end(resolve)); }

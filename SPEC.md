@@ -302,8 +302,14 @@ If the project has `.mise.toml`/`.tool-versions` and `mise` is installed, comman
   Use `tb dagger` when you need a fully isolated containerized run.
 - **Dagger engine**: `tb doctor` checks the engine container exists and is labelled
   `dev.testbed.managed=true`; `tb gc` and `tb down` must never stop it.
-- **Suite `install:`** (optional string): dependency-install command used by `tb dagger`
-  (and by `tb test` only when `--install` is passed). Overrides stack detection.
+- **Suite `install:`** (optional string): dependency-install command used by `tb dagger`.
+  Overrides stack detection. Host `tb test` runs it (else the lockfile install: `npm ci`,
+  `pnpm install --frozen-lockfile` or `yarn install --frozen-lockfile`) when `--install` is
+  passed, or automatically when the suite `cwd` has `package.json` but no `node_modules`
+  (fresh worktrees). At most once per directory per run, under a machine-wide lock
+  (`locks/node-install.lock`). A suite whose `cwd` still has no `node_modules` gets
+  `npm_config_cache=<stateRoot>/npm-cache/<slug>` (unless already set), so concurrent runs
+  never race on the shared `~/.npm/_npx` cache.
 - `tb dagger` resolves `services` params with the CLI's templating and passes them in a
   private temp file (0600, deleted after the call; never on the command line); direct
   `dagger call` gets literal values only. Modules the Dagger module lacks (all but postgres,

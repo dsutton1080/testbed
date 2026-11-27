@@ -595,3 +595,63 @@ test('tb test --down stops the env when tb test is interrupted', { timeout: 60_0
     assert.equal((await envState(s)).status, 'stopped');
   } finally { await tbCli(s, ['down', '--json']); await s.cleanup(); }
 });
+
+// ---- Host Node dependencies: fresh worktrees and the shared npx cache --------
+const depsManifest = tests => ({ version: 1, name: 'deps', tests });
+const fakeBin = async (s, name, body) => {
+  const bin = path.join(s.dir, 'bin'); await fs.mkdir(bin, { recursive: true });
+  await fs.writeFile(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return `${bin}:${s.env.PATH}`;
+};
+test('tb test installs missing node_modules once per dir, from the lockfile', { timeout: 60_000 }, async () => {
+  const s = await scratch({
+    manifest: depsManifest({ a: { cwd: 'web', run: 'test -f node_modules/.installed' }, b: { cwd: 'web', run: 'test -f node_modules/.installed' } }),
+    files: { 'web/package.json': '{}', 'web/package-lock.json': '{}' },
+  });
+  try {
+    const PATH = await fakeBin(s, 'npm', 'echo "$*" >> "$TB_NPM_LOG"; mkdir -p node_modules && touch node_modules/.installed');
+    const npmLog = path.join(s.dir, 'npm.log');
+    const r = json(await tbCli(s, ['test', '--json'], { PATH, TB_NPM_LOG: npmLog }));
+    assert.equal(r.status, 'passed', JSON.stringify(r));
+    assert.deepEqual((await fs.readFile(npmLog, 'utf8')).trim().split('\n'), ['ci'], 'npm ci runs once for both suites');
+    assert.deepEqual(r.suites.map(x => x.install), ['ran', undefined], 'b finds node_modules from a');
+    // node_modules present now: no install on the next run.
+    const again = json(await tbCli(s, ['test', '--json'], { PATH, TB_NPM_LOG: npmLog }));
+    assert.equal(again.status, 'passed'); assert.deepEqual(again.suites.map(x => x.install), [undefined, undefined]);
+    assert.equal((await fs.readFile(npmLog, 'utf8')).trim().split('\n').length, 1);
+    // --install forces it even though node_modules exists, still once per dir.
+    const forced = json(await tbCli(s, ['test', '--install', '--json'], { PATH, TB_NPM_LOG: npmLog }));
+    assert.deepEqual(forced.suites.map(x => x.install), ['ran', 'reused']);
+    assert.equal((await fs.readFile(npmLog, 'utf8')).trim().split('\n').length, 2);
+  } finally { await s.cleanup(); }
+});
+test('tb test prefers the suite install: command and reports install failures', { timeout: 60_000 }, async () => {
+  const s = await scratch({
+    manifest: depsManifest({ ok: { run: 'test -f node_modules/custom', install: 'mkdir -p node_modules && touch node_modules/custom' }, bad: { cwd: 'other', run: 'true', install: 'exit 7' } }),
+    files: { 'package.json': '{}', 'package-lock.json': '{}', 'other/package.json': '{}' },
+  });
+  try {
+    const r = json(await tbCli(s, ['test', '--json']));
+    const [ok, bad] = r.suites;
+    assert.equal(ok.status, 'passed', JSON.stringify(r)); assert.equal(ok.install, 'ran');
+    assert.equal(bad.status, 'failed'); assert.equal(bad.install, 'failed'); assert.equal(bad.exitCode, 7);
+  } finally { await s.cleanup(); }
+});
+test('tb test leaves dirs without package.json or lockfile alone, and isolates npx there', { timeout: 60_000 }, async () => {
+  const s = await scratch({
+    manifest: depsManifest({ bare: { run: 'echo "$npm_config_cache" > cache.txt' }, nolock: { cwd: 'nolock', run: 'echo "$npm_config_cache" > cache.txt' }, local: { cwd: 'local', run: 'echo "${npm_config_cache-unset}" > cache.txt' } }),
+    files: { 'nolock/package.json': '{}', 'local/package.json': '{}', 'local/node_modules/.keep': '' },
+  });
+  try {
+    const r = json(await tbCli(s, ['test', '--json'], { npm_config_cache: '' }));
+    assert.equal(r.status, 'passed', JSON.stringify(r));
+    assert.deepEqual(r.suites.map(x => x.install), [undefined, undefined, undefined], 'nothing to install without a lockfile');
+    const own = path.join(s.root, 'npm-cache', 'deps');
+    assert.equal((await fs.readFile(path.join(s.project, 'cache.txt'), 'utf8')).trim(), own);
+    assert.equal((await fs.readFile(path.join(s.project, 'nolock/cache.txt'), 'utf8')).trim(), own);
+    assert.equal((await fs.readFile(path.join(s.project, 'local/cache.txt'), 'utf8')).trim(), '', 'local node_modules: shared cache untouched');
+    // An explicit npm cache is respected.
+    await tbCli(s, ['test', 'bare', '--json'], { npm_config_cache: '/explicit/cache' });
+    assert.equal((await fs.readFile(path.join(s.project, 'cache.txt'), 'utf8')).trim(), '/explicit/cache');
+  } finally { await s.cleanup(); }
+});

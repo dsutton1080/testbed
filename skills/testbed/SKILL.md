@@ -32,6 +32,8 @@ tb down                 # when you're finished, unless the user wants it left ru
   `tb down --up-id <upId>`. Don't use `createdAt` to tell who started an env: it
   survives restarts.
 
+- Fresh worktree? `tb test` installs a suite dir's locked Node deps itself when
+  `node_modules` is missing (suite `install:` or `npm ci`/pnpm/yarn); `--install` forces it.
 - Never hardcode ports or `localhost:3000`; read URLs from `tb up --json` / `tb url --json`.
 - `tb exec -- <cmd>` runs anything with the env's variables injected (DB URLs etc.).
 - Each worktree is a separate env; it's safe to run in parallel with other threads.
