@@ -176,7 +176,10 @@ export async function composeUp(state, env, onStart = () => {}) {
   await assertProjectOwned(state.composeProject, state.slug);
   await assertResourcesOwned(await stateResources(state), state.slug);
   onStart();
-  await command('docker', composeArgs(state, ['up', '-d', '--wait', '--wait-timeout', '120']), { cwd: state.projectDir, env });
+  // --build: without it Compose reuses any existing image for `build:` services,
+  // so source/dependency changes since the last build silently go untested.
+  // Unchanged sources hit the layer cache, so this is cheap when nothing changed.
+  await command('docker', composeArgs(state, ['up', '-d', '--build', '--wait', '--wait-timeout', '120']), { cwd: state.projectDir, env });
 }
 export async function composeDown(state, volumes = false) {
   if (!state.compose) return;

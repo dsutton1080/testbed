@@ -100,6 +100,12 @@ test('ownership: an unlabelled same-name volume blocks compose up and down --vol
   await assert.rejects(composeUp(state, process.env), /Refusing to use or remove volume tb-app_postgres-data/);
   assert.ok(!(await calls()).some(c => c[0] === 'compose'), 'compose must never run');
 }, { scenario: { volumes: [{ Name: 'tb-app_postgres-data', Labels: null }] } }));
+test('compose up rebuilds build: services so tests never run against stale images', () => isolated(async ({ dir, calls }) => {
+  await composeUp(composeState(dir, { volumes: [], networks: [] }), process.env);
+  const up = (await calls()).find(c => c[0] === 'compose' && c.includes('up'));
+  assert.ok(up, 'compose up must run');
+  assert.ok(up.includes('--build'), `compose up must pass --build: ${up.join(' ')}`);
+}, { scenario: {} }));
 test('ownership: a volume labelled for another slug is refused; owned resources pass', () => isolated(async ({ dir, calls }) => {
   await assert.rejects(assertResourcesOwned({ volumes: ['tb-app_other'] }, 'app'), /tb-app_other/);
   await assertResourcesOwned({ volumes: ['tb-app_postgres-data', 'tb-app_absent'], networks: ['tb-app_default'] }, 'app');
